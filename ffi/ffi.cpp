@@ -317,6 +317,86 @@ LEAN_EXPORT uint64_t inputLanguage_hash(uint8_t il)
       static_cast<cvc5::modes::InputLanguage>(il));
 }
 
+/** Applies the `foreach` callback `fn` to the Lean object `o` (if any), as the
+ * runtime expects of an external object's children, e.g., when marking it as
+ * shared between threads: `lean_apply_1` consumes `fn` and its argument. */
+static inline void foreach_visit(b_lean_obj_arg fn, b_lean_obj_arg o)
+{
+  if (o == nullptr) return;
+  lean_inc(fn);
+  lean_inc(o);
+  lean_dec(lean_apply_1(fn, o));
+}
+
+// # Boxed objects and their term manager
+//
+// A cvc5 object points into the term manager that created it (in cvc5 1.3, a
+// raw `TermManager*` and nodes that are handed back to the term manager's node
+// manager when the object is destroyed), so a term manager may only be freed
+// once every object created from it is gone. Each boxed object therefore holds
+// a Lean reference to the Lean object of its term manager, its *owner*,
+// released only after the object itself is deleted. Null objects have no owner.
+
+/** The payload of every boxed object but term managers and (synthesis) results.
+ */
+struct OwnedBox
+{
+  lean_object* d_owner;  // the term manager's Lean object, or null
+  void* d_val;           // the cvc5 object
+};
+
+static lean_external_class* g_termManager_class = nullptr;
+
+/** The term manager `o` was created from: `o` itself if it is a term manager.
+ */
+static inline lean_object* owner_of(b_lean_obj_arg o)
+{
+  if (lean_get_external_class(o) == g_termManager_class) return o;
+  return static_cast<OwnedBox*>(lean_get_external_data(o))->d_owner;
+}
+
+// The helpers below are templates, so they need C++ linkage.
+extern "C++" {
+
+template <class T>
+static void owned_finalize(void* obj)
+{
+  OwnedBox* box = static_cast<OwnedBox*>(obj);
+  // First the object, which may hand nodes back to its term manager, then the
+  // reference that keeps the term manager alive.
+  delete static_cast<T*>(box->d_val);
+  if (box->d_owner != nullptr) lean_dec(box->d_owner);
+  delete box;
+}
+
+static void owned_foreach(void* obj, b_lean_obj_arg fn)
+{
+  foreach_visit(fn, static_cast<OwnedBox*>(obj)->d_owner);
+}
+
+/** Boxes `val`, owned by the term manager `owner` (or by none, if null). */
+template <class T>
+static inline lean_obj_res owned_box(lean_external_class*& cls,
+                                     b_lean_obj_arg owner,
+                                     T* val)
+{
+  if (cls == nullptr)
+  {
+    cls = lean_register_external_class(owned_finalize<T>, owned_foreach);
+  }
+  if (owner != nullptr) lean_inc(owner);
+  return lean_alloc_external(cls, new OwnedBox{owner, val});
+}
+
+template <class T>
+static inline T* owned_unbox(b_lean_obj_arg o)
+{
+  return static_cast<T*>(
+      static_cast<OwnedBox*>(lean_get_external_data(o))->d_val);
+}
+
+}  // extern "C++"
+
 static void result_finalize(void* obj) { delete static_cast<Result*>(obj); }
 
 static void result_foreach(void*, b_lean_obj_arg)
@@ -418,32 +498,21 @@ LEAN_EXPORT lean_obj_res synthResult_toString(b_lean_obj_arg r)
   return lean_mk_string(synthResult_unbox(r)->toString().c_str());
 }
 
-static void sort_finalize(void* obj) { delete static_cast<Sort*>(obj); }
-
-static void sort_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Sort` does not contain nested Lean objects
-}
-
 static lean_external_class* g_sort_class = nullptr;
 
-static inline lean_obj_res sort_box(Sort* s)
+static inline lean_obj_res sort_box(b_lean_obj_arg owner, Sort* s)
 {
-  if (g_sort_class == nullptr)
-  {
-    g_sort_class = lean_register_external_class(sort_finalize, sort_foreach);
-  }
-  return lean_alloc_external(g_sort_class, s);
+  return owned_box(g_sort_class, owner, s);
 }
 
 static inline const Sort* sort_unbox(b_lean_obj_arg s)
 {
-  return static_cast<Sort*>(lean_get_external_data(s));
+  return owned_unbox<Sort>(s);
 }
 
 LEAN_EXPORT lean_obj_res sort_null(b_lean_obj_arg unit)
 {
-  return sort_box(new Sort());
+  return sort_box(nullptr, new Sort());
 }
 
 LEAN_EXPORT lean_bool sort_isNull(b_lean_obj_arg sort)
@@ -637,7 +706,7 @@ LEAN_EXPORT lean_obj_res sort_getFunctionDomainSorts(b_lean_obj_arg s)
   lean_object* ds = lean_mk_empty_array();
   for (const Sort& domain : domains)
   {
-    ds = lean_array_push(ds, sort_box(new Sort(domain)));
+    ds = lean_array_push(ds, sort_box(owner_of(s), new Sort(domain)));
   }
   return except_ok(ds);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -646,43 +715,48 @@ LEAN_EXPORT lean_obj_res sort_getFunctionDomainSorts(b_lean_obj_arg s)
 LEAN_EXPORT lean_obj_res sort_getFunctionCodomainSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      sort_box(new Sort(sort_unbox(s)->getFunctionCodomainSort())));
+  return except_ok(sort_box(
+      owner_of(s), new Sort(sort_unbox(s)->getFunctionCodomainSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getArrayIndexSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(sort_unbox(s)->getArrayIndexSort())));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->getArrayIndexSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getArrayElementSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(sort_unbox(s)->getArrayElementSort())));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->getArrayElementSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getSetElementSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(sort_unbox(s)->getSetElementSort())));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->getSetElementSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getBagElementSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(sort_unbox(s)->getBagElementSort())));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->getBagElementSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getSequenceElementSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(sort_unbox(s)->getSequenceElementSort())));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->getSequenceElementSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -762,7 +836,7 @@ LEAN_EXPORT lean_obj_res sort_getTupleSorts(b_lean_obj_arg s)
   lean_object* array = lean_mk_empty_array();
   for (const Sort& sort : sorts)
   {
-    array = lean_array_push(array, sort_box(new Sort(sort)));
+    array = lean_array_push(array, sort_box(owner_of(s), new Sort(sort)));
   }
   return except_ok(array);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -771,7 +845,8 @@ LEAN_EXPORT lean_obj_res sort_getTupleSorts(b_lean_obj_arg s)
 LEAN_EXPORT lean_obj_res sort_getNullableElementSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(sort_unbox(s)->getNullableElementSort())));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->getNullableElementSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -779,7 +854,8 @@ LEAN_EXPORT lean_obj_res sort_getUninterpretedSortConstructor(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   return except_ok(
-      sort_box(new Sort((sort_unbox(s)->getUninterpretedSortConstructor()))));
+      sort_box(owner_of(s),
+               new Sort((sort_unbox(s)->getUninterpretedSortConstructor()))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -790,7 +866,7 @@ LEAN_EXPORT lean_obj_res sort_getInstantiatedParameters(b_lean_obj_arg s)
   lean_object* ps = lean_mk_empty_array();
   for (const Sort& param : params)
   {
-    ps = lean_array_push(ps, sort_box(new Sort(param)));
+    ps = lean_array_push(ps, sort_box(owner_of(s), new Sort(param)));
   }
   return except_ok(ps);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -805,7 +881,8 @@ LEAN_EXPORT lean_obj_res sort_instantiate(b_lean_obj_arg s,
   {
     cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(params, i)));
   }
-  return except_ok(sort_box(new Sort(sort_unbox(s)->instantiate(cvc5Sorts))));
+  return except_ok(
+      sort_box(owner_of(s), new Sort(sort_unbox(s)->instantiate(cvc5Sorts))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -826,6 +903,7 @@ LEAN_EXPORT lean_obj_res sort_substitute(b_lean_obj_arg s,
         *sort_unbox(lean_array_get_core(replacements, i)));
   }
   return except_ok(sort_box(
+      owner_of(s),
       new Sort(sort_unbox(s)->substitute(cvc5Sorts, cvc5Replacements))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
@@ -847,7 +925,7 @@ sort_getDatatypeConstructorDomainSorts(b_lean_obj_arg s)
   lean_object* ds = lean_mk_empty_array();
   for (const Sort& domain : domains)
   {
-    ds = lean_array_push(ds, sort_box(new Sort(domain)));
+    ds = lean_array_push(ds, sort_box(owner_of(s), new Sort(domain)));
   }
   return except_ok(ds);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -858,39 +936,40 @@ sort_getDatatypeConstructorCodomainSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   return except_ok(
-      sort_box(new Sort(sort_unbox(s)->getDatatypeConstructorCodomainSort())));
+      sort_box(owner_of(s),
+               new Sort(sort_unbox(s)->getDatatypeConstructorCodomainSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getDatatypeSelectorDomainSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      sort_box(new Sort(sort_unbox(s)->getDatatypeSelectorDomainSort())));
+  return except_ok(sort_box(
+      owner_of(s), new Sort(sort_unbox(s)->getDatatypeSelectorDomainSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getDatatypeSelectorCodomainSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      sort_box(new Sort(sort_unbox(s)->getDatatypeSelectorCodomainSort())));
+  return except_ok(sort_box(
+      owner_of(s), new Sort(sort_unbox(s)->getDatatypeSelectorCodomainSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getDatatypeTesterDomainSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      sort_box(new Sort(sort_unbox(s)->getDatatypeTesterDomainSort())));
+  return except_ok(sort_box(
+      owner_of(s), new Sort(sort_unbox(s)->getDatatypeTesterDomainSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res sort_getDatatypeTesterCodomainSort(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      sort_box(new Sort(sort_unbox(s)->getDatatypeTesterCodomainSort())));
+  return except_ok(sort_box(
+      owner_of(s), new Sort(sort_unbox(s)->getDatatypeTesterCodomainSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -906,37 +985,26 @@ LEAN_EXPORT lean_obj_res sort_toString(b_lean_obj_arg s)
   return lean_mk_string(sort_unbox(s)->toString().c_str());
 }
 
-static void op_finalize(void* obj) { delete static_cast<Op*>(obj); }
-
-static void op_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Op` does not contain nested Lean objects
-}
-
 static lean_external_class* g_op_class = nullptr;
 
-static inline lean_obj_res op_box(Op* op)
+static inline lean_obj_res op_box(b_lean_obj_arg owner, Op* op)
 {
-  if (g_op_class == nullptr)
-  {
-    g_op_class = lean_register_external_class(op_finalize, op_foreach);
-  }
-  return lean_alloc_external(g_op_class, op);
+  return owned_box(g_op_class, owner, op);
 }
 
 static inline const Op* op_unbox(b_lean_obj_arg op)
 {
-  return static_cast<Op*>(lean_get_external_data(op));
+  return owned_unbox<Op>(op);
 }
 
 static inline Op* mut_op_unbox(b_lean_obj_arg op)
 {
-  return static_cast<Op*>(lean_get_external_data(op));
+  return owned_unbox<Op>(op);
 }
 
 LEAN_EXPORT lean_obj_res op_null(b_lean_obj_arg unit)
 {
-  return op_box(new Op());
+  return op_box(nullptr, new Op());
 }
 
 LEAN_EXPORT uint16_t op_getKind(b_lean_obj_arg op)
@@ -969,11 +1037,12 @@ LEAN_EXPORT lean_bool op_beq(b_lean_obj_arg l, b_lean_obj_arg r)
   return bool_box(*op_unbox(l) == *op_unbox(r));
 }
 
-static inline lean_obj_res term_box(Term* t);
+static inline lean_obj_res term_box(b_lean_obj_arg owner, Term* t);
 
 LEAN_EXPORT lean_obj_res op_get(b_lean_obj_arg op, b_lean_obj_arg i)
 {
-  return term_box(new Term((*mut_op_unbox(op))[lean_usize_of_nat(i)]));
+  return term_box(owner_of(op),
+                  new Term((*mut_op_unbox(op))[lean_usize_of_nat(i)]));
 }
 
 LEAN_EXPORT lean_obj_res op_toString(b_lean_obj_arg op)
@@ -981,32 +1050,21 @@ LEAN_EXPORT lean_obj_res op_toString(b_lean_obj_arg op)
   return lean_mk_string(op_unbox(op)->toString().c_str());
 }
 
-static void term_finalize(void* obj) { delete static_cast<Term*>(obj); }
-
-static void term_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Term` does not contain nested Lean objects
-}
-
 static lean_external_class* g_term_class = nullptr;
 
-static inline lean_obj_res term_box(Term* t)
+static inline lean_obj_res term_box(b_lean_obj_arg owner, Term* t)
 {
-  if (g_term_class == nullptr)
-  {
-    g_term_class = lean_register_external_class(term_finalize, term_foreach);
-  }
-  return lean_alloc_external(g_term_class, t);
+  return owned_box(g_term_class, owner, t);
 }
 
 static inline const Term* term_unbox(b_lean_obj_arg t)
 {
-  return static_cast<Term*>(lean_get_external_data(t));
+  return owned_unbox<Term>(t);
 }
 
 LEAN_EXPORT lean_obj_res term_null(b_lean_obj_arg unit)
 {
-  return term_box(new Term());
+  return term_box(nullptr, new Term());
 }
 
 LEAN_EXPORT lean_bool term_isNull(b_lean_obj_arg t)
@@ -1017,45 +1075,47 @@ LEAN_EXPORT lean_bool term_isNull(b_lean_obj_arg t)
 LEAN_EXPORT lean_obj_res term_not(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t)->notTerm())));
+  return except_ok(term_box(owner_of(t), new Term(term_unbox(t)->notTerm())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res term_and(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      term_box(new Term(term_unbox(t1)->andTerm(*term_unbox(t2)))));
+  return except_ok(term_box(
+      owner_of(t1), new Term(term_unbox(t1)->andTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res term_or(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t1)->orTerm(*term_unbox(t2)))));
+  return except_ok(term_box(owner_of(t1),
+                            new Term(term_unbox(t1)->orTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res term_xor(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      term_box(new Term(term_unbox(t1)->xorTerm(*term_unbox(t2)))));
+  return except_ok(term_box(
+      owner_of(t1), new Term(term_unbox(t1)->xorTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res term_eq(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t1)->eqTerm(*term_unbox(t2)))));
+  return except_ok(term_box(owner_of(t1),
+                            new Term(term_unbox(t1)->eqTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res term_imp(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(
-      term_box(new Term(term_unbox(t1)->impTerm(*term_unbox(t2)))));
+  return except_ok(term_box(
+      owner_of(t1), new Term(term_unbox(t1)->impTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1065,6 +1125,7 @@ LEAN_EXPORT lean_obj_res term_ite(b_lean_obj_arg t1,
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   return except_ok(term_box(
+      owner_of(t1),
       new Term(term_unbox(t1)->iteTerm(*term_unbox(t2), *term_unbox(t3)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
@@ -1089,14 +1150,14 @@ LEAN_EXPORT lean_bool term_hasOp(b_lean_obj_arg t)
 LEAN_EXPORT lean_obj_res term_getOp(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(op_box(new Op(term_unbox(t)->getOp())));
+  return except_ok(op_box(owner_of(t), new Op(term_unbox(t)->getOp())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res term_getSort(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(sort_box(new Sort(term_unbox(t)->getSort())));
+  return except_ok(sort_box(owner_of(t), new Sort(term_unbox(t)->getSort())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1117,6 +1178,7 @@ LEAN_EXPORT lean_obj_res term_substitute(b_lean_obj_arg t,
         *term_unbox(lean_array_get_core(replacements, i)));
   }
   return except_ok(term_box(
+      owner_of(t),
       new Term(term_unbox(t)->substitute(cvc5Terms, cvc5Replacements))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -1209,7 +1271,7 @@ LEAN_EXPORT lean_obj_res term_getTupleValue(b_lean_obj_arg t)
   lean_object* elems = lean_mk_empty_array();
   for (const Term& elem : elemVec)
   {
-    elems = lean_array_push(elems, term_box(new Term(elem)));
+    elems = lean_array_push(elems, term_box(owner_of(t), new Term(elem)));
   }
   return except_ok(elems);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -1379,9 +1441,10 @@ LEAN_EXPORT lean_obj_res term_getFloatingPointValue(b_lean_obj_arg t)
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   std::tuple<uint32_t, uint32_t, Term> triplet =
       term_unbox(t)->getFloatingPointValue();
-  return except_ok(prod_mk(lean_box_uint32(std::get<0>(triplet)),
-                           prod_mk(lean_box_uint32(std::get<1>(triplet)),
-                                   term_box(new Term(std::get<2>(triplet))))));
+  return except_ok(
+      prod_mk(lean_box_uint32(std::get<0>(triplet)),
+              prod_mk(lean_box_uint32(std::get<1>(triplet)),
+                      term_box(owner_of(t), new Term(std::get<2>(triplet))))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1397,7 +1460,7 @@ LEAN_EXPORT lean_obj_res term_getSetValue(b_lean_obj_arg t)
   lean_object* elems = lean_mk_empty_array();
   for (auto elem : elemVec)
   {
-    elems = lean_array_push(elems, term_box(new Term(elem)));
+    elems = lean_array_push(elems, term_box(owner_of(t), new Term(elem)));
   }
   return except_ok(elems);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -1415,7 +1478,7 @@ LEAN_EXPORT lean_obj_res term_getSequenceValue(b_lean_obj_arg t)
   lean_object* elems = lean_mk_empty_array();
   for (auto elem : elemVec)
   {
-    elems = lean_array_push(elems, term_box(new Term(elem)));
+    elems = lean_array_push(elems, term_box(owner_of(t), new Term(elem)));
   }
   return except_ok(elems);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -1430,7 +1493,7 @@ LEAN_EXPORT lean_obj_res term_getCardinalityConstraint(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   std::pair<Sort, uint32_t> pair = term_unbox(t)->getCardinalityConstraint();
-  return except_ok(prod_mk(sort_box(new Sort(std::get<0>(pair))),
+  return except_ok(prod_mk(sort_box(owner_of(t), new Sort(std::get<0>(pair))),
                            lean_box_uint32(std::get<1>(pair))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
@@ -1445,8 +1508,9 @@ LEAN_EXPORT lean_obj_res term_getRealAlgebraicNumberDefiningPolynomial(
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   return except_ok(
-      term_box(new Term(term_unbox(t)->getRealAlgebraicNumberDefiningPolynomial(
-          *term_unbox(v)))));
+      term_box(owner_of(t),
+               new Term(term_unbox(t)->getRealAlgebraicNumberDefiningPolynomial(
+                   *term_unbox(v)))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1454,7 +1518,8 @@ LEAN_EXPORT lean_obj_res term_getRealAlgebraicNumberLowerBound(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   return except_ok(
-      term_box(new Term(term_unbox(t)->getRealAlgebraicNumberLowerBound())));
+      term_box(owner_of(t),
+               new Term(term_unbox(t)->getRealAlgebraicNumberLowerBound())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1462,7 +1527,8 @@ LEAN_EXPORT lean_obj_res term_getRealAlgebraicNumberUpperBound(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
   return except_ok(
-      term_box(new Term(term_unbox(t)->getRealAlgebraicNumberUpperBound())));
+      term_box(owner_of(t),
+               new Term(term_unbox(t)->getRealAlgebraicNumberUpperBound())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1486,7 +1552,8 @@ LEAN_EXPORT lean_bool term_isConstArray(b_lean_obj_arg t)
 LEAN_EXPORT lean_obj_res term_getConstArrayBase(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t)->getConstArrayBase())));
+  return except_ok(
+      term_box(owner_of(t), new Term(term_unbox(t)->getConstArrayBase())));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
@@ -1507,45 +1574,47 @@ LEAN_EXPORT lean_obj_res term_getSymbol(b_lean_obj_arg t)
 LEAN_EXPORT lean_obj_res term_notTerm(b_lean_obj_arg t)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t)->notTerm())));
+  return except_ok(term_box(owner_of(t), new Term(term_unbox(t)->notTerm())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res term_andTerm(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return except_ok(
-      term_box(new Term(term_unbox(t1)->andTerm(*term_unbox(t2)))));
+  return except_ok(term_box(
+      owner_of(t1), new Term(term_unbox(t1)->andTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res term_orTerm(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t1)->orTerm(*term_unbox(t2)))));
+  return except_ok(term_box(owner_of(t1),
+                            new Term(term_unbox(t1)->orTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res term_xorTerm(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return except_ok(
-      term_box(new Term(term_unbox(t1)->xorTerm(*term_unbox(t2)))));
+  return except_ok(term_box(
+      owner_of(t1), new Term(term_unbox(t1)->xorTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res term_eqTerm(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return except_ok(term_box(new Term(term_unbox(t1)->eqTerm(*term_unbox(t2)))));
+  return except_ok(term_box(owner_of(t1),
+                            new Term(term_unbox(t1)->eqTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res term_impTerm(b_lean_obj_arg t1, b_lean_obj_arg t2)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return except_ok(
-      term_box(new Term(term_unbox(t1)->impTerm(*term_unbox(t2)))));
+  return except_ok(term_box(
+      owner_of(t1), new Term(term_unbox(t1)->impTerm(*term_unbox(t2)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -1555,6 +1624,7 @@ LEAN_EXPORT lean_obj_res term_iteTerm(b_lean_obj_arg cnd,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return except_ok(term_box(
+      owner_of(cnd),
       new Term(term_unbox(cnd)->iteTerm(*term_unbox(thn), *term_unbox(els)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -1590,7 +1660,7 @@ LEAN_EXPORT lean_obj_res term_getSkolemIndices(b_lean_obj_arg t)
   lean_object* as = lean_mk_empty_array();
   for (const Term& arg : args)
   {
-    as = lean_array_push(as, term_box(new Term(arg)));
+    as = lean_array_push(as, term_box(owner_of(t), new Term(arg)));
   }
   return except_ok(as);
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -1598,35 +1668,25 @@ LEAN_EXPORT lean_obj_res term_getSkolemIndices(b_lean_obj_arg t)
 
 LEAN_EXPORT lean_obj_res term_get(b_lean_obj_arg t, b_lean_obj_arg i)
 {
-  return term_box(new Term((*term_unbox(t))[lean_usize_of_nat(i)]));
-}
-
-static void proof_finalize(void* obj) { delete static_cast<Proof*>(obj); }
-
-static void proof_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Proof` does not contain nested Lean objects
+  return term_box(owner_of(t),
+                  new Term((*term_unbox(t))[lean_usize_of_nat(i)]));
 }
 
 static lean_external_class* g_proof_class = nullptr;
 
-static inline lean_obj_res proof_box(Proof* p)
+static inline lean_obj_res proof_box(b_lean_obj_arg owner, Proof* p)
 {
-  if (g_proof_class == nullptr)
-  {
-    g_proof_class = lean_register_external_class(proof_finalize, proof_foreach);
-  }
-  return lean_alloc_external(g_proof_class, p);
+  return owned_box(g_proof_class, owner, p);
 }
 
 static inline const Proof* proof_unbox(b_lean_obj_arg p)
 {
-  return static_cast<Proof*>(lean_get_external_data(p));
+  return owned_unbox<Proof>(p);
 }
 
 LEAN_EXPORT lean_obj_res proof_null(b_lean_obj_arg unit)
 {
-  return proof_box(new Proof());
+  return proof_box(nullptr, new Proof());
 }
 
 LEAN_EXPORT uint8_t proof_getRule(b_lean_obj_arg p)
@@ -1643,7 +1703,7 @@ LEAN_EXPORT lean_obj_res proof_getRewriteRule(b_lean_obj_arg p)
 
 LEAN_EXPORT lean_obj_res proof_getResult(b_lean_obj_arg p)
 {
-  return term_box(new Term(proof_unbox(p)->getResult()));
+  return term_box(owner_of(p), new Term(proof_unbox(p)->getResult()));
 }
 
 LEAN_EXPORT lean_obj_res proof_getChildren(b_lean_obj_arg p)
@@ -1652,7 +1712,7 @@ LEAN_EXPORT lean_obj_res proof_getChildren(b_lean_obj_arg p)
   lean_object* cs = lean_mk_empty_array();
   for (const Proof& child : children)
   {
-    cs = lean_array_push(cs, proof_box(new Proof(child)));
+    cs = lean_array_push(cs, proof_box(owner_of(p), new Proof(child)));
   }
   return cs;
 }
@@ -1663,7 +1723,7 @@ LEAN_EXPORT lean_obj_res proof_getArguments(b_lean_obj_arg p)
   lean_object* as = lean_mk_empty_array();
   for (const Term& arg : args)
   {
-    as = lean_array_push(as, term_box(new Term(arg)));
+    as = lean_array_push(as, term_box(owner_of(p), new Term(arg)));
   }
   return as;
 }
@@ -1689,8 +1749,6 @@ static void termManager_foreach(void*, b_lean_obj_arg)
 {
   // do nothing since `TermManager` does not contain nested Lean objects
 }
-
-static lean_external_class* g_termManager_class = nullptr;
 
 static inline lean_obj_res tm_box(TermManager* tm)
 {
@@ -1719,305 +1777,183 @@ LEAN_EXPORT lean_obj_res termManager_new()
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
-static void solver_finalize(void* obj) { delete static_cast<Solver*>(obj); }
-
-static void solver_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Solver` does not contain nested Lean objects
-}
-
 static lean_external_class* g_solver_class = nullptr;
 
-static inline lean_obj_res solver_box(Solver* s)
+static inline lean_obj_res solver_box(b_lean_obj_arg owner, Solver* s)
 {
-  if (g_solver_class == nullptr)
-  {
-    g_solver_class =
-        lean_register_external_class(solver_finalize, solver_foreach);
-  }
-  return lean_alloc_external(g_solver_class, s);
+  return owned_box(g_solver_class, owner, s);
 }
 
 static inline Solver* solver_unbox(b_lean_obj_arg s)
 {
-  return static_cast<Solver*>(lean_get_external_data(s));
-}
-
-static void datatypeConstructorDecl_finalize(void* obj)
-{
-  delete static_cast<DatatypeConstructorDecl*>(obj);
-}
-
-static void datatypeConstructorDecl_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `DatatypeConstructorDecl` does not contain nested Lean
-  // objects
+  return owned_unbox<Solver>(s);
 }
 
 static lean_external_class* g_datatypeConstructorDecl_class = nullptr;
 
 static inline lean_obj_res datatypeConstructorDecl_box(
-    DatatypeConstructorDecl* datatypeConstructorDecl)
+    b_lean_obj_arg owner, DatatypeConstructorDecl* datatypeConstructorDecl)
 {
-  if (g_datatypeConstructorDecl_class == nullptr)
-  {
-    g_datatypeConstructorDecl_class = lean_register_external_class(
-        datatypeConstructorDecl_finalize, datatypeConstructorDecl_foreach);
-  }
-  return lean_alloc_external(g_datatypeConstructorDecl_class,
-                             datatypeConstructorDecl);
+  return owned_box(
+      g_datatypeConstructorDecl_class, owner, datatypeConstructorDecl);
 }
 
 static inline const DatatypeConstructorDecl* datatypeConstructorDecl_unbox(
     b_lean_obj_arg datatypeConstructorDecl)
 {
-  return static_cast<DatatypeConstructorDecl*>(
-      lean_get_external_data(datatypeConstructorDecl));
+  return owned_unbox<DatatypeConstructorDecl>(datatypeConstructorDecl);
 }
 
 static inline DatatypeConstructorDecl* mut_datatypeConstructorDecl_unbox(
     b_lean_obj_arg datatypeConstructorDecl)
 {
-  return static_cast<DatatypeConstructorDecl*>(
-      lean_get_external_data(datatypeConstructorDecl));
-}
-
-static void datatypeDecl_finalize(void* obj)
-{
-  delete static_cast<DatatypeDecl*>(obj);
-}
-
-static void datatypeDecl_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `DatatypeDecl` does not contain nested Lean objects
+  return owned_unbox<DatatypeConstructorDecl>(datatypeConstructorDecl);
 }
 
 static lean_external_class* g_datatypeDecl_class = nullptr;
 
-static inline lean_obj_res datatypeDecl_box(DatatypeDecl* datatypeDecl)
+static inline lean_obj_res datatypeDecl_box(b_lean_obj_arg owner,
+                                            DatatypeDecl* datatypeDecl)
 {
-  if (g_datatypeDecl_class == nullptr)
-  {
-    g_datatypeDecl_class = lean_register_external_class(datatypeDecl_finalize,
-                                                        datatypeDecl_foreach);
-  }
-  return lean_alloc_external(g_datatypeDecl_class, datatypeDecl);
+  return owned_box(g_datatypeDecl_class, owner, datatypeDecl);
 }
 
 static inline const DatatypeDecl* datatypeDecl_unbox(
     b_lean_obj_arg datatypeDecl)
 {
-  return static_cast<DatatypeDecl*>(lean_get_external_data(datatypeDecl));
+  return owned_unbox<DatatypeDecl>(datatypeDecl);
 }
 
 static inline DatatypeDecl* mut_datatypeDecl_unbox(b_lean_obj_arg datatypeDecl)
 {
-  return static_cast<DatatypeDecl*>(lean_get_external_data(datatypeDecl));
-}
-
-static void datatype_finalize(void* obj) { delete static_cast<Datatype*>(obj); }
-
-static void datatype_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Datatype` does not contain nested Lean objects
+  return owned_unbox<DatatypeDecl>(datatypeDecl);
 }
 
 static lean_external_class* g_datatype_class = nullptr;
 
-static inline lean_obj_res datatype_box(Datatype* datatype)
+static inline lean_obj_res datatype_box(b_lean_obj_arg owner,
+                                        Datatype* datatype)
 {
-  if (g_datatype_class == nullptr)
-  {
-    g_datatype_class =
-        lean_register_external_class(datatype_finalize, datatype_foreach);
-  }
-  return lean_alloc_external(g_datatype_class, datatype);
+  return owned_box(g_datatype_class, owner, datatype);
 }
 
 static inline const Datatype* datatype_unbox(b_lean_obj_arg datatype)
 {
-  return static_cast<Datatype*>(lean_get_external_data(datatype));
+  return owned_unbox<Datatype>(datatype);
 }
 
 static inline Datatype* mut_datatype_unbox(b_lean_obj_arg datatype)
 {
-  return static_cast<Datatype*>(lean_get_external_data(datatype));
-}
-
-static void datatypeConstructor_finalize(void* obj)
-{
-  delete static_cast<DatatypeConstructor*>(obj);
-}
-
-static void datatypeConstructor_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `DatatypeConstructor` does not contain nested Lean objects
+  return owned_unbox<Datatype>(datatype);
 }
 
 static lean_external_class* g_datatypeConstructor_class = nullptr;
 
 static inline lean_obj_res datatypeConstructor_box(
-    DatatypeConstructor* datatype)
+    b_lean_obj_arg owner, DatatypeConstructor* datatype)
 {
-  if (g_datatypeConstructor_class == nullptr)
-  {
-    g_datatypeConstructor_class = lean_register_external_class(
-        datatypeConstructor_finalize, datatypeConstructor_foreach);
-  }
-  return lean_alloc_external(g_datatypeConstructor_class, datatype);
+  return owned_box(g_datatypeConstructor_class, owner, datatype);
 }
 
 static inline const DatatypeConstructor* datatypeConstructor_unbox(
     b_lean_obj_arg datatype)
 {
-  return static_cast<DatatypeConstructor*>(lean_get_external_data(datatype));
+  return owned_unbox<DatatypeConstructor>(datatype);
 }
 
 static inline DatatypeConstructor* mut_datatypeConstructor_unbox(
     b_lean_obj_arg datatype)
 {
-  return static_cast<DatatypeConstructor*>(lean_get_external_data(datatype));
-}
-
-static void datatypeSelector_finalize(void* obj)
-{
-  delete static_cast<DatatypeSelector*>(obj);
-}
-
-static void datatypeSelector_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `DatatypeSelector` does not contain nested Lean objects
+  return owned_unbox<DatatypeConstructor>(datatype);
 }
 
 static lean_external_class* g_datatypeSelector_class = nullptr;
 
-static inline lean_obj_res datatypeSelector_box(DatatypeSelector* datatype)
+static inline lean_obj_res datatypeSelector_box(b_lean_obj_arg owner,
+                                                DatatypeSelector* datatype)
 {
-  if (g_datatypeSelector_class == nullptr)
-  {
-    g_datatypeSelector_class = lean_register_external_class(
-        datatypeSelector_finalize, datatypeSelector_foreach);
-  }
-  return lean_alloc_external(g_datatypeSelector_class, datatype);
+  return owned_box(g_datatypeSelector_class, owner, datatype);
 }
 
 static inline const DatatypeSelector* datatypeSelector_unbox(
     b_lean_obj_arg datatype)
 {
-  return static_cast<DatatypeSelector*>(lean_get_external_data(datatype));
+  return owned_unbox<DatatypeSelector>(datatype);
 }
 
 static inline DatatypeSelector* mut_datatypeSelector_unbox(
     b_lean_obj_arg datatype)
 {
-  return static_cast<DatatypeSelector*>(lean_get_external_data(datatype));
-}
-
-static void grammar_finalize(void* obj) { delete static_cast<Grammar*>(obj); }
-
-static void grammar_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Grammar` does not contain nested Lean objects
+  return owned_unbox<DatatypeSelector>(datatype);
 }
 
 static lean_external_class* g_grammar_class = nullptr;
 
-static inline lean_obj_res grammar_box(Grammar* grammar)
+static inline lean_obj_res grammar_box(b_lean_obj_arg owner, Grammar* grammar)
 {
-  if (g_grammar_class == nullptr)
-  {
-    g_grammar_class =
-        lean_register_external_class(grammar_finalize, grammar_foreach);
-  }
-  return lean_alloc_external(g_grammar_class, grammar);
+  return owned_box(g_grammar_class, owner, grammar);
 }
 
 static inline const Grammar* grammar_unbox(b_lean_obj_arg grammar)
 {
-  return static_cast<Grammar*>(lean_get_external_data(grammar));
+  return owned_unbox<Grammar>(grammar);
 }
 
 static inline Grammar* mut_grammar_unbox(b_lean_obj_arg grammar)
 {
-  return static_cast<Grammar*>(lean_get_external_data(grammar));
-}
-
-static void command_finalize(void* obj)
-{
-  delete static_cast<cvc5::parser::Command*>(obj);
-}
-
-static void command_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `Command` does not contain nested Lean objects
+  return owned_unbox<Grammar>(grammar);
 }
 
 static lean_external_class* g_command_class = nullptr;
 
-static inline lean_obj_res cmd_box(cvc5::parser::Command* cmd)
+static inline lean_obj_res cmd_box(b_lean_obj_arg owner,
+                                   cvc5::parser::Command* cmd)
 {
-  if (g_command_class == nullptr)
-  {
-    g_command_class =
-        lean_register_external_class(command_finalize, command_foreach);
-  }
-  return lean_alloc_external(g_command_class, cmd);
+  return owned_box(g_command_class, owner, cmd);
 }
 
 static inline const cvc5::parser::Command* cmd_unbox(b_lean_obj_arg cmd)
 {
-  return static_cast<cvc5::parser::Command*>(lean_get_external_data(cmd));
+  return owned_unbox<cvc5::parser::Command>(cmd);
 }
 
 static inline cvc5::parser::Command* mut_cmd_unbox(b_lean_obj_arg cmd)
 {
-  return static_cast<cvc5::parser::Command*>(lean_get_external_data(cmd));
-}
-
-static void symbolManager_finalize(void* obj)
-{
-  delete static_cast<cvc5::parser::SymbolManager*>(obj);
-}
-
-static void symbolManager_foreach(void*, b_lean_obj_arg)
-{
-  // do nothing since `SymbolManager` does not contain nested Lean objects
+  return owned_unbox<cvc5::parser::Command>(cmd);
 }
 
 static lean_external_class* g_symbolManager_class = nullptr;
 
-static inline lean_obj_res sm_box(cvc5::parser::SymbolManager* sm)
+static inline lean_obj_res sm_box(b_lean_obj_arg owner,
+                                  cvc5::parser::SymbolManager* sm)
 {
-  if (g_symbolManager_class == nullptr)
-  {
-    g_symbolManager_class = lean_register_external_class(symbolManager_finalize,
-                                                         symbolManager_foreach);
-  }
-  return lean_alloc_external(g_symbolManager_class, sm);
+  return owned_box(g_symbolManager_class, owner, sm);
 }
 
 static inline const cvc5::parser::SymbolManager* sm_unbox(b_lean_obj_arg sm)
 {
-  return static_cast<cvc5::parser::SymbolManager*>(lean_get_external_data(sm));
+  return owned_unbox<cvc5::parser::SymbolManager>(sm);
 }
 
 static inline cvc5::parser::SymbolManager* mut_sm_unbox(b_lean_obj_arg sm)
 {
-  return static_cast<cvc5::parser::SymbolManager*>(lean_get_external_data(sm));
+  return owned_unbox<cvc5::parser::SymbolManager>(sm);
 }
 
 LEAN_EXPORT lean_obj_res symbolManager_new(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sm_box(new cvc5::parser::SymbolManager(*mut_tm_unbox(tm))));
+  return env_val(
+      sm_box(owner_of(tm), new cvc5::parser::SymbolManager(*mut_tm_unbox(tm))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 /** An input parser, with the Lean objects it points into: it keeps its solver
- * (and symbol manager) alive. */
+ * (and symbol manager) alive. Its first member is an `OwnedBox`, owned by the
+ * solver's term manager, so that `owner_of` applies to parsers as well. */
 struct InputParserBox
 {
-  cvc5::parser::InputParser* d_parser;
+  OwnedBox d_box;  // `d_val` is the `cvc5::parser::InputParser*`
   lean_object* d_solver;
   lean_object* d_sm;  // may be null
 };
@@ -2025,26 +1961,17 @@ struct InputParserBox
 static void inputParser_finalize(void* obj)
 {
   InputParserBox* box = static_cast<InputParserBox*>(obj);
-  delete box->d_parser;
+  delete static_cast<cvc5::parser::InputParser*>(box->d_box.d_val);
   lean_dec(box->d_solver);
   if (box->d_sm != nullptr) lean_dec(box->d_sm);
+  if (box->d_box.d_owner != nullptr) lean_dec(box->d_box.d_owner);
   delete box;
-}
-
-/** Applies the `foreach` callback `fn` to the Lean object `o` (if any), as the
- * runtime expects of an external object's children, e.g., when marking it as
- * shared between threads: `lean_apply_1` consumes `fn` and its argument. */
-static inline void foreach_visit(b_lean_obj_arg fn, b_lean_obj_arg o)
-{
-  if (o == nullptr) return;
-  lean_inc(fn);
-  lean_inc(o);
-  lean_dec(lean_apply_1(fn, o));
 }
 
 static void inputParser_foreach(void* obj, b_lean_obj_arg fn)
 {
   InputParserBox* box = static_cast<InputParserBox*>(obj);
+  foreach_visit(fn, box->d_box.d_owner);
   foreach_visit(fn, box->d_solver);
   foreach_visit(fn, box->d_sm);
 }
@@ -2060,21 +1987,23 @@ static inline lean_obj_res parser_box(cvc5::parser::InputParser* parser,
     g_inputParser_class =
         lean_register_external_class(inputParser_finalize, inputParser_foreach);
   }
+  lean_object* owner = owner_of(solver);
+  if (owner != nullptr) lean_inc(owner);
   lean_inc(solver);
   if (sm != nullptr) lean_inc(sm);
   return lean_alloc_external(g_inputParser_class,
-                             new InputParserBox{parser, solver, sm});
+                             new InputParserBox{{owner, parser}, solver, sm});
 }
 
 static inline const cvc5::parser::InputParser* parser_unbox(
     b_lean_obj_arg parser)
 {
-  return static_cast<InputParserBox*>(lean_get_external_data(parser))->d_parser;
+  return owned_unbox<cvc5::parser::InputParser>(parser);
 }
 
 static inline cvc5::parser::InputParser* mut_parser_unbox(b_lean_obj_arg parser)
 {
-  return static_cast<InputParserBox*>(lean_get_external_data(parser))->d_parser;
+  return owned_unbox<cvc5::parser::InputParser>(parser);
 }
 
 LEAN_EXPORT lean_obj_res inputParser_ofSolver(b_lean_obj_arg solver)
@@ -2101,42 +2030,48 @@ LEAN_EXPORT lean_obj_res inputParser_ofSolverAndSM(b_lean_obj_arg solver,
 LEAN_EXPORT lean_obj_res termManager_getBooleanSort(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->getBooleanSort())));
+  return env_val(
+      sort_box(owner_of(tm), new Sort(mut_tm_unbox(tm)->getBooleanSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_getIntegerSort(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->getIntegerSort())));
+  return env_val(
+      sort_box(owner_of(tm), new Sort(mut_tm_unbox(tm)->getIntegerSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_getRealSort(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->getRealSort())));
+  return env_val(
+      sort_box(owner_of(tm), new Sort(mut_tm_unbox(tm)->getRealSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_getRegExpSort(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->getRegExpSort())));
+  return env_val(
+      sort_box(owner_of(tm), new Sort(mut_tm_unbox(tm)->getRegExpSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_getRoundingModeSort(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->getRoundingModeSort())));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->getRoundingModeSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_getStringSort(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->getStringSort())));
+  return env_val(
+      sort_box(owner_of(tm), new Sort(mut_tm_unbox(tm)->getStringSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2145,8 +2080,9 @@ LEAN_EXPORT lean_obj_res termManager_mkArraySort(b_lean_obj_arg tm,
                                                  b_lean_obj_arg elmSort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkArraySort(
-      *sort_unbox(idxSort), *sort_unbox(elmSort)))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkArraySort(
+                              *sort_unbox(idxSort), *sort_unbox(elmSort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2154,7 +2090,8 @@ LEAN_EXPORT lean_obj_res termManager_mkBitVectorSort(b_lean_obj_arg tm,
                                                      uint32_t size)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkBitVectorSort(size))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkBitVectorSort(size))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2163,8 +2100,8 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPointSort(b_lean_obj_arg tm,
                                                          uint32_t sig)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkFloatingPointSort(exp, sig))));
+  return env_val(sort_box(
+      owner_of(tm), new Sort(mut_tm_unbox(tm)->mkFloatingPointSort(exp, sig))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2172,8 +2109,9 @@ LEAN_EXPORT lean_obj_res termManager_mkFiniteFieldSortOfString(
     b_lean_obj_arg tm, b_lean_obj_arg size, uint32_t base)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(
-      mut_tm_unbox(tm)->mkFiniteFieldSort(lean_string_cstr(size), base))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkFiniteFieldSort(
+                              lean_string_cstr(size), base))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2187,8 +2125,9 @@ LEAN_EXPORT lean_obj_res termManager_mkFunctionSort(b_lean_obj_arg tm,
   {
     cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
-  return env_val(sort_box(new Sort(
-      mut_tm_unbox(tm)->mkFunctionSort(cvc5Sorts, *sort_unbox(codomain)))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkFunctionSort(
+                              cvc5Sorts, *sort_unbox(codomain)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2202,8 +2141,9 @@ LEAN_EXPORT lean_obj_res termManager_mkSkolem(b_lean_obj_arg tm,
   {
     indexVec.push_back(*term_unbox(lean_array_get_core(indices, i)));
   }
-  return env_val(term_box(new Term(
-      mut_tm_unbox(tm)->mkSkolem(static_cast<SkolemId>(si), indexVec))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkSkolem(
+                              static_cast<SkolemId>(si), indexVec))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2225,8 +2165,8 @@ LEAN_EXPORT lean_obj_res termManager_mkPredicateSort(b_lean_obj_arg tm,
   {
     cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
-  return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkPredicateSort(cvc5Sorts))));
+  return env_val(sort_box(
+      owner_of(tm), new Sort(mut_tm_unbox(tm)->mkPredicateSort(cvc5Sorts))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2239,7 +2179,8 @@ LEAN_EXPORT lean_obj_res termManager_mkTupleSort(b_lean_obj_arg tm,
   {
     cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkTupleSort(cvc5Sorts))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkTupleSort(cvc5Sorts))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2254,7 +2195,8 @@ LEAN_EXPORT lean_obj_res termManager_mkRecordSort(b_lean_obj_arg tm,
     fieldsVec.push_back(std::make_pair(lean_string_cstr(prod_fst(prod)),
                                        *sort_unbox(prod_snd(prod))));
   }
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkRecordSort(fieldsVec))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkRecordSort(fieldsVec))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2262,8 +2204,8 @@ LEAN_EXPORT lean_obj_res termManager_mkSetSort(b_lean_obj_arg tm,
                                                b_lean_obj_arg sort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkSetSort(*sort_unbox(sort)))));
+  return env_val(sort_box(
+      owner_of(tm), new Sort(mut_tm_unbox(tm)->mkSetSort(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2271,8 +2213,8 @@ LEAN_EXPORT lean_obj_res termManager_mkBagSort(b_lean_obj_arg tm,
                                                b_lean_obj_arg sort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkBagSort(*sort_unbox(sort)))));
+  return env_val(sort_box(
+      owner_of(tm), new Sort(mut_tm_unbox(tm)->mkBagSort(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2281,7 +2223,8 @@ LEAN_EXPORT lean_obj_res termManager_mkSequenceSort(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkSequenceSort(*sort_unbox(sort)))));
+      sort_box(owner_of(tm),
+               new Sort(mut_tm_unbox(tm)->mkSequenceSort(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2290,7 +2233,8 @@ LEAN_EXPORT lean_obj_res termManager_mkAbstractSort(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   SortKind k = static_cast<SortKind>(static_cast<int32_t>(kind) - 2);
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkAbstractSort(k))));
+  return env_val(
+      sort_box(owner_of(tm), new Sort(mut_tm_unbox(tm)->mkAbstractSort(k))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2298,8 +2242,9 @@ LEAN_EXPORT lean_obj_res termManager_mkUninterpretedSort(b_lean_obj_arg tm,
                                                          b_lean_obj_arg symbol)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(
-      mut_tm_unbox(tm)->mkUninterpretedSort(lean_string_cstr(symbol)))));
+  return env_val(sort_box(owner_of(tm),
+                          new Sort(mut_tm_unbox(tm)->mkUninterpretedSort(
+                              lean_string_cstr(symbol)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2307,8 +2252,10 @@ LEAN_EXPORT lean_obj_res termManager_mkUnresolvedDatatypeSort(
     b_lean_obj_arg tm, b_lean_obj_arg symbol, b_lean_obj_arg arity)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkUnresolvedDatatypeSort(
-      lean_string_cstr(symbol), lean_usize_of_nat(arity)))));
+  return env_val(
+      sort_box(owner_of(tm),
+               new Sort(mut_tm_unbox(tm)->mkUnresolvedDatatypeSort(
+                   lean_string_cstr(symbol), lean_usize_of_nat(arity)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2317,8 +2264,9 @@ LEAN_EXPORT lean_obj_res termManager_mkUninterpretedSortConstructorSort(
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkUninterpretedSortConstructorSort(
-          lean_usize_of_nat(arity), lean_string_cstr(symbol)))));
+      sort_box(owner_of(tm),
+               new Sort(mut_tm_unbox(tm)->mkUninterpretedSortConstructorSort(
+                   lean_usize_of_nat(arity), lean_string_cstr(symbol)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2327,7 +2275,8 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableSort(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      sort_box(new Sort(mut_tm_unbox(tm)->mkNullableSort(*sort_unbox(sort)))));
+      sort_box(owner_of(tm),
+               new Sort(mut_tm_unbox(tm)->mkNullableSort(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2336,6 +2285,7 @@ LEAN_EXPORT lean_obj_res termManager_mkParamSort(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(sort_box(
+      owner_of(tm),
       new Sort(mut_tm_unbox(tm)->mkParamSort(lean_string_cstr(symbol)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -2345,29 +2295,29 @@ LEAN_EXPORT lean_obj_res termManager_mkParamSort(b_lean_obj_arg tm,
 LEAN_EXPORT lean_obj_res termManager_mkBoolean(b_lean_obj_arg tm, lean_bool val)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkBoolean(bool_unbox(val)))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkBoolean(bool_unbox(val)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkTrue(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkTrue())));
+  return env_val(term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkTrue())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkFalse(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkFalse())));
+  return env_val(term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkFalse())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkPi(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkPi())));
+  return env_val(term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkPi())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2376,7 +2326,8 @@ LEAN_EXPORT lean_obj_res termManager_mkIntegerOfString(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkInteger(lean_string_cstr(val)))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkInteger(lean_string_cstr(val)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2384,29 +2335,32 @@ LEAN_EXPORT lean_obj_res termManager_mkRealOfString(b_lean_obj_arg tm,
                                                     b_lean_obj_arg val)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkReal(lean_string_cstr(val)))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkReal(lean_string_cstr(val)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkRegexpAll(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkRegexpAll())));
+  return env_val(
+      term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkRegexpAll())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkRegexpAllchar(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkRegexpAllchar())));
+  return env_val(
+      term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkRegexpAllchar())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkRegexpNone(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkRegexpNone())));
+  return env_val(
+      term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkRegexpNone())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2414,8 +2368,8 @@ LEAN_EXPORT lean_obj_res termManager_mkEmptySet(b_lean_obj_arg tm,
                                                 b_lean_obj_arg sort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkEmptySet(*sort_unbox(sort)))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkEmptySet(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2423,15 +2377,16 @@ LEAN_EXPORT lean_obj_res termManager_mkEmptyBag(b_lean_obj_arg tm,
                                                 b_lean_obj_arg sort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkEmptyBag(*sort_unbox(sort)))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkEmptyBag(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res termManager_mkSepEmp(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkSepEmp())));
+  return env_val(
+      term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkSepEmp())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2439,8 +2394,8 @@ LEAN_EXPORT lean_obj_res termManager_mkSepNil(b_lean_obj_arg tm,
                                               b_lean_obj_arg sort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkSepNil(*sort_unbox(sort)))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkSepNil(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2449,8 +2404,10 @@ LEAN_EXPORT lean_obj_res termManager_mkString(b_lean_obj_arg tm,
                                               lean_bool useEscSequences)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkString(
-      lean_string_cstr(s), bool_unbox(useEscSequences)))));
+  return env_val(
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkString(
+                   lean_string_cstr(s), bool_unbox(useEscSequences)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2459,7 +2416,8 @@ LEAN_EXPORT lean_obj_res termManager_mkEmptySequence(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkEmptySequence(*sort_unbox(sort)))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkEmptySequence(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2468,7 +2426,8 @@ LEAN_EXPORT lean_obj_res termManager_mkUniverseSet(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkUniverseSet(*sort_unbox(sort)))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkUniverseSet(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2477,7 +2436,8 @@ LEAN_EXPORT lean_obj_res termManager_mkBitVector(b_lean_obj_arg tm,
                                                  uint64_t val)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkBitVector(size, val))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkBitVector(size, val))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2487,8 +2447,9 @@ LEAN_EXPORT lean_obj_res termManager_mkBitVectorOfString(b_lean_obj_arg tm,
                                                          uint32_t base)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(
-      mut_tm_unbox(tm)->mkBitVector(size, lean_string_cstr(s), base))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkBitVector(
+                              size, lean_string_cstr(s), base))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2496,8 +2457,10 @@ LEAN_EXPORT lean_obj_res termManager_mkFiniteFieldElemOfString(
     b_lean_obj_arg tm, b_lean_obj_arg value, b_lean_obj_arg sort, uint32_t base)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkFiniteFieldElem(
-      lean_string_cstr(value), *sort_unbox(sort), base))));
+  return env_val(
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkFiniteFieldElem(
+                   lean_string_cstr(value), *sort_unbox(sort), base))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2506,8 +2469,9 @@ LEAN_EXPORT lean_obj_res termManager_mkConstArray(b_lean_obj_arg tm,
                                                   b_lean_obj_arg val)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(
-      mut_tm_unbox(tm)->mkConstArray(*sort_unbox(sort), *term_unbox(val)))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkConstArray(
+                              *sort_unbox(sort), *term_unbox(val)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2517,7 +2481,8 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPointPosInf(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkFloatingPointPosInf(exp, sig))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkFloatingPointPosInf(exp, sig))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2527,7 +2492,8 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPointNegInf(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkFloatingPointNegInf(exp, sig))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkFloatingPointNegInf(exp, sig))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2536,8 +2502,8 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPointNaN(b_lean_obj_arg tm,
                                                         uint32_t sig)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkFloatingPointNaN(exp, sig))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkFloatingPointNaN(exp, sig))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2547,7 +2513,8 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPointPosZero(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkFloatingPointPosZero(exp, sig))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkFloatingPointPosZero(exp, sig))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2557,7 +2524,8 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPointNegZero(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkFloatingPointNegZero(exp, sig))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkFloatingPointNegZero(exp, sig))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2565,8 +2533,9 @@ LEAN_EXPORT lean_obj_res termManager_mkRoundingMode(b_lean_obj_arg tm,
                                                     uint8_t rm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(
-      mut_tm_unbox(tm)->mkRoundingMode(static_cast<RoundingMode>(rm)))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkRoundingMode(
+                              static_cast<RoundingMode>(rm)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2577,6 +2546,7 @@ LEAN_EXPORT lean_obj_res termManager_mkFloatingPoint(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(term_box(
+      owner_of(tm),
       new Term(mut_tm_unbox(tm)->mkFloatingPoint(exp, sig, *term_unbox(val)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -2588,8 +2558,10 @@ termManager_mkFloatingPointOfComponents(b_lean_obj_arg tm,
                                         b_lean_obj_arg sig)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkFloatingPoint(
-      *term_unbox(sign), *term_unbox(exp), *term_unbox(sig)))));
+  return env_val(
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkFloatingPoint(
+                   *term_unbox(sign), *term_unbox(exp), *term_unbox(sig)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2597,8 +2569,9 @@ LEAN_EXPORT lean_obj_res termManager_mkCardinalityConstraint(
     b_lean_obj_arg tm, b_lean_obj_arg sort, uint32_t upperBound)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkCardinalityConstraint(
-      *sort_unbox(sort), upperBound))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkCardinalityConstraint(
+                              *sort_unbox(sort), upperBound))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2611,7 +2584,8 @@ LEAN_EXPORT lean_obj_res termManager_mkTuple(b_lean_obj_arg tm,
   {
     cs.push_back(*term_unbox(lean_array_get_core(terms, i)));
   }
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkTuple(cs))));
+  return env_val(
+      term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkTuple(cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2620,7 +2594,8 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableSome(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkNullableSome(*term_unbox(term)))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkNullableSome(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2629,7 +2604,8 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableVal(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkNullableVal(*term_unbox(term)))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkNullableVal(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2638,6 +2614,7 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableIsNull(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(term_box(
+      owner_of(tm),
       new Term(mut_tm_unbox(tm)->mkNullableIsNull(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -2647,6 +2624,7 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableIsSome(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(term_box(
+      owner_of(tm),
       new Term(mut_tm_unbox(tm)->mkNullableIsSome(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -2656,7 +2634,8 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableNull(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkNullableNull(*sort_unbox(sort)))));
+      term_box(owner_of(tm),
+               new Term(mut_tm_unbox(tm)->mkNullableNull(*sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2671,7 +2650,8 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableLift(b_lean_obj_arg tm,
   {
     cs.push_back(*term_unbox(lean_array_get_core(args, i)));
   }
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkNullableLift(k, cs))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkNullableLift(k, cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2686,7 +2666,8 @@ LEAN_EXPORT lean_obj_res termManager_mkTerm(b_lean_obj_arg tm,
   {
     cs.push_back(*term_unbox(lean_array_get_core(children, i)));
   }
-  return env_val(term_box(new Term(mut_tm_unbox(tm)->mkTerm(k, cs))));
+  return env_val(
+      term_box(owner_of(tm), new Term(mut_tm_unbox(tm)->mkTerm(k, cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2700,8 +2681,8 @@ LEAN_EXPORT lean_obj_res termManager_mkTermOfOp(b_lean_obj_arg tm,
   {
     cs.push_back(*term_unbox(lean_array_get_core(children, i)));
   }
-  return env_val(
-      term_box(new Term(mut_tm_unbox(tm)->mkTerm(*op_unbox(op), cs))));
+  return env_val(term_box(
+      owner_of(tm), new Term(mut_tm_unbox(tm)->mkTerm(*op_unbox(op), cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2710,8 +2691,9 @@ LEAN_EXPORT lean_obj_res termManager_mkConst(b_lean_obj_arg tm,
                                              b_lean_obj_arg symbol)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(
-      mut_tm_unbox(tm)->mkConst(*sort_unbox(sort), lean_string_cstr(symbol)))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkConst(
+                              *sort_unbox(sort), lean_string_cstr(symbol)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2720,8 +2702,9 @@ LEAN_EXPORT lean_obj_res termManager_mkVar(b_lean_obj_arg tm,
                                            b_lean_obj_arg symbol)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(
-      mut_tm_unbox(tm)->mkVar(*sort_unbox(sort), lean_string_cstr(symbol)))));
+  return env_val(term_box(owner_of(tm),
+                          new Term(mut_tm_unbox(tm)->mkVar(
+                              *sort_unbox(sort), lean_string_cstr(symbol)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2736,7 +2719,8 @@ LEAN_EXPORT lean_obj_res termManager_mkOpOfIndices(b_lean_obj_arg tm,
   {
     indices.push_back(lean_uint32_of_nat(lean_array_get_core(args, i)));
   }
-  return env_val(op_box(new Op(mut_tm_unbox(tm)->mkOp(k, indices))));
+  return env_val(
+      op_box(owner_of(tm), new Op(mut_tm_unbox(tm)->mkOp(k, indices))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2746,8 +2730,8 @@ LEAN_EXPORT lean_obj_res termManager_mkOpOfString(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   Kind k = static_cast<Kind>(static_cast<int32_t>(kind) - 2);
-  return env_val(
-      op_box(new Op(mut_tm_unbox(tm)->mkOp(k, lean_string_cstr(arg)))));
+  return env_val(op_box(
+      owner_of(tm), new Op(mut_tm_unbox(tm)->mkOp(k, lean_string_cstr(arg)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2762,8 +2746,9 @@ LEAN_EXPORT lean_obj_res termManager_mkDatatypeDecl(b_lean_obj_arg tm,
   {
     ss.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
-  return env_val(
-      datatypeDecl_box(new DatatypeDecl(mut_tm_unbox(tm)->mkDatatypeDecl(
+  return env_val(datatypeDecl_box(
+      owner_of(tm),
+      new DatatypeDecl(mut_tm_unbox(tm)->mkDatatypeDecl(
           lean_string_cstr(name), ss, bool_unbox(isCoDatatype)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -2772,8 +2757,10 @@ LEAN_EXPORT lean_obj_res
 termManager_mkDatatypeConstructorDecl(b_lean_obj_arg tm, b_lean_obj_arg name)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(datatypeConstructorDecl_box(new DatatypeConstructorDecl(
-      mut_tm_unbox(tm)->mkDatatypeConstructorDecl(lean_string_cstr(name)))));
+  return env_val(datatypeConstructorDecl_box(
+      owner_of(tm),
+      new DatatypeConstructorDecl(mut_tm_unbox(tm)->mkDatatypeConstructorDecl(
+          lean_string_cstr(name)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -2782,6 +2769,7 @@ LEAN_EXPORT lean_obj_res termManager_mkDatatypeSort(b_lean_obj_arg tm,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(sort_box(
+      owner_of(tm),
       new Sort(mut_tm_unbox(tm)->mkDatatypeSort(*datatypeDecl_unbox(dtDecl)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -2799,7 +2787,7 @@ LEAN_EXPORT lean_obj_res termManager_mkDatatypeSorts(b_lean_obj_arg tm,
   lean_object* sorts = lean_mk_empty_array();
   for (const Sort& sort : sortsVec)
   {
-    sorts = lean_array_push(sorts, sort_box(new Sort(sort)));
+    sorts = lean_array_push(sorts, sort_box(owner_of(tm), new Sort(sort)));
   }
   return env_val(sorts);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -2809,7 +2797,7 @@ LEAN_EXPORT lean_obj_res termManager_mkDatatypeSorts(b_lean_obj_arg tm,
 
 LEAN_EXPORT lean_obj_res datatypeConstructorDecl_null(b_lean_obj_arg unit)
 {
-  return datatypeConstructorDecl_box(new DatatypeConstructorDecl());
+  return datatypeConstructorDecl_box(nullptr, new DatatypeConstructorDecl());
 }
 
 LEAN_EXPORT lean_bool datatypeConstructorDecl_isNull(b_lean_obj_arg dtConsDecl)
@@ -2846,8 +2834,10 @@ lean_obj_arg datatypeConstructorDecl_pseudo_clone(lean_obj_arg dtConsDecl)
     return dtConsDecl;
   else
   {
-    lean_obj_res copy = datatypeConstructorDecl_box(new DatatypeConstructorDecl(
-        *datatypeConstructorDecl_unbox(dtConsDecl)));
+    lean_obj_res copy = datatypeConstructorDecl_box(
+        owner_of(dtConsDecl),
+        new DatatypeConstructorDecl(
+            *datatypeConstructorDecl_unbox(dtConsDecl)));
     lean_dec(dtConsDecl);
     return copy;
   }
@@ -2891,7 +2881,7 @@ LEAN_EXPORT lean_obj_res datatypeConstructorDecl_addSelectorUnresolved(
 
 LEAN_EXPORT lean_obj_res datatypeDecl_null(b_lean_obj_arg unit)
 {
-  return datatypeDecl_box(new DatatypeDecl());
+  return datatypeDecl_box(nullptr, new DatatypeDecl());
 }
 
 LEAN_EXPORT lean_bool datatypeDecl_isNull(b_lean_obj_arg dtDecl)
@@ -2948,7 +2938,8 @@ lean_obj_arg datatypeDecl_pseudo_clone(lean_obj_arg datatypeDecl)
   else
   {
     lean_obj_res copy =
-        datatypeDecl_box(new DatatypeDecl(*datatypeDecl_unbox(datatypeDecl)));
+        datatypeDecl_box(owner_of(datatypeDecl),
+                         new DatatypeDecl(*datatypeDecl_unbox(datatypeDecl)));
     lean_dec(datatypeDecl);
     return copy;
   }
@@ -2969,7 +2960,7 @@ LEAN_EXPORT lean_obj_res datatypeDecl_addConstructor(lean_obj_arg dtDeclArg,
 
 LEAN_EXPORT lean_obj_res datatypeSelector_null(b_lean_obj_arg unit)
 {
-  return datatypeSelector_box(new DatatypeSelector());
+  return datatypeSelector_box(nullptr, new DatatypeSelector());
 }
 
 LEAN_EXPORT lean_bool datatypeSelector_isNull(b_lean_obj_arg dtCons)
@@ -3003,7 +2994,8 @@ LEAN_EXPORT lean_obj_res datatypeSelector_getName(b_lean_obj_arg dtSelector)
 LEAN_EXPORT lean_obj_res datatypeSelector_getTerm(b_lean_obj_arg dtCons)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(datatypeSelector_unbox(dtCons)->getTerm())));
+  return env_val(term_box(owner_of(dtCons),
+                          new Term(datatypeSelector_unbox(dtCons)->getTerm())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3011,7 +3003,8 @@ LEAN_EXPORT lean_obj_res datatypeSelector_getUpdaterTerm(b_lean_obj_arg dtCons)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(datatypeSelector_unbox(dtCons)->getUpdaterTerm())));
+      term_box(owner_of(dtCons),
+               new Term(datatypeSelector_unbox(dtCons)->getUpdaterTerm())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3019,7 +3012,8 @@ LEAN_EXPORT lean_obj_res datatypeSelector_getCodomainSort(b_lean_obj_arg dtCons)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      sort_box(new Sort(datatypeSelector_unbox(dtCons)->getCodomainSort())));
+      sort_box(owner_of(dtCons),
+               new Sort(datatypeSelector_unbox(dtCons)->getCodomainSort())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3027,7 +3021,7 @@ LEAN_EXPORT lean_obj_res datatypeSelector_getCodomainSort(b_lean_obj_arg dtCons)
 
 LEAN_EXPORT lean_obj_res datatypeConstructor_null(b_lean_obj_arg unit)
 {
-  return datatypeConstructor_box(new DatatypeConstructor());
+  return datatypeConstructor_box(nullptr, new DatatypeConstructor());
 }
 
 LEAN_EXPORT lean_bool datatypeConstructor_isNull(b_lean_obj_arg dtCons)
@@ -3065,7 +3059,8 @@ LEAN_EXPORT lean_obj_res datatypeConstructor_getTerm(b_lean_obj_arg dtCons)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(datatypeConstructor_unbox(dtCons)->getTerm())));
+      term_box(owner_of(dtCons),
+               new Term(datatypeConstructor_unbox(dtCons)->getTerm())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3074,8 +3069,9 @@ LEAN_EXPORT lean_obj_res datatypeConstructor_getInstantiatedTerm(
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(datatypeConstructor_unbox(dtCons)->getInstantiatedTerm(
-          *sort_unbox(retSort)))));
+      term_box(owner_of(dtCons),
+               new Term(datatypeConstructor_unbox(dtCons)->getInstantiatedTerm(
+                   *sort_unbox(retSort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3084,7 +3080,8 @@ datatypeConstructor_getTesterTerm(b_lean_obj_arg dtCons)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(datatypeConstructor_unbox(dtCons)->getTesterTerm())));
+      term_box(owner_of(dtCons),
+               new Term(datatypeConstructor_unbox(dtCons)->getTesterTerm())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3099,16 +3096,19 @@ LEAN_EXPORT lean_obj_res datatypeConstructor_getSelector(b_lean_obj_arg dtCons,
                                                          b_lean_obj_arg name)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(datatypeSelector_box(new DatatypeSelector(
-      datatypeConstructor_unbox(dtCons)->getSelector(lean_string_cstr(name)))));
+  return env_val(datatypeSelector_box(
+      owner_of(dtCons),
+      new DatatypeSelector(datatypeConstructor_unbox(dtCons)->getSelector(
+          lean_string_cstr(name)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res
 datatypeConstructor_getSelectorAt(b_lean_obj_arg dtCons, b_lean_obj_arg idx)
 {
-  return datatypeSelector_box(new DatatypeSelector(
-      (*datatypeConstructor_unbox(dtCons))[lean_usize_of_nat(idx)]));
+  return datatypeSelector_box(owner_of(dtCons),
+                              new DatatypeSelector((*datatypeConstructor_unbox(
+                                  dtCons))[lean_usize_of_nat(idx)]));
 }
 
 // # Datatype imports
@@ -3116,13 +3116,14 @@ datatypeConstructor_getSelectorAt(b_lean_obj_arg dtCons, b_lean_obj_arg idx)
 LEAN_EXPORT lean_obj_res sort_getDatatype(b_lean_obj_arg s)
 {
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_BEGIN;
-  return except_ok(datatype_box(new Datatype((sort_unbox(s)->getDatatype()))));
+  return except_ok(
+      datatype_box(owner_of(s), new Datatype((sort_unbox(s)->getDatatype()))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
 }
 
 LEAN_EXPORT lean_obj_res datatype_null(b_lean_obj_arg unit)
 {
-  return datatype_box(new Datatype());
+  return datatype_box(nullptr, new Datatype());
 }
 
 LEAN_EXPORT lean_bool datatype_isNull(b_lean_obj_arg datatype)
@@ -3152,7 +3153,8 @@ LEAN_EXPORT lean_obj_res datatype_getParameters(b_lean_obj_arg datatype)
   lean_object* sorts = lean_mk_empty_array();
   for (const Sort& sort : sortsVec)
   {
-    sorts = lean_array_push(sorts, sort_box(new Sort(sort)));
+    sorts =
+        lean_array_push(sorts, sort_box(owner_of(datatype), new Sort(sort)));
   }
   return env_val(sorts);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3206,24 +3208,29 @@ LEAN_EXPORT lean_obj_res datatype_getConstructor(b_lean_obj_arg datatype,
                                                  b_lean_obj_arg name)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(datatypeConstructor_box(new DatatypeConstructor(
-      datatype_unbox(datatype)->getConstructor(lean_string_cstr(name)))));
+  return env_val(datatypeConstructor_box(
+      owner_of(datatype),
+      new DatatypeConstructor(
+          datatype_unbox(datatype)->getConstructor(lean_string_cstr(name)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res datatype_getConstructorAt(b_lean_obj_arg datatype,
                                                    b_lean_obj_arg idx)
 {
-  return datatypeConstructor_box(new DatatypeConstructor(
-      (*datatype_unbox(datatype))[lean_usize_of_nat(idx)]));
+  return datatypeConstructor_box(owner_of(datatype),
+                                 new DatatypeConstructor((*datatype_unbox(
+                                     datatype))[lean_usize_of_nat(idx)]));
 }
 
 LEAN_EXPORT lean_obj_res datatype_getSelector(b_lean_obj_arg datatype,
                                               b_lean_obj_arg name)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(datatypeSelector_box(new DatatypeSelector(
-      datatype_unbox(datatype)->getSelector(lean_string_cstr(name)))));
+  return env_val(datatypeSelector_box(
+      owner_of(datatype),
+      new DatatypeSelector(
+          datatype_unbox(datatype)->getSelector(lean_string_cstr(name)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3257,7 +3264,8 @@ lean_obj_arg grammar_pseudo_clone(lean_obj_arg grammar)
     return grammar;
   else
   {
-    lean_obj_res copy = grammar_box(new Grammar(*grammar_unbox(grammar)));
+    lean_obj_res copy =
+        grammar_box(owner_of(grammar), new Grammar(*grammar_unbox(grammar)));
     lean_dec(grammar);
     return copy;
   }
@@ -3384,7 +3392,8 @@ LEAN_EXPORT lean_obj_res symbolManager_getDeclaredSorts(b_lean_obj_arg sm)
   lean_object* declaredSorts = lean_mk_empty_array();
   for (const Sort& sortVar : sortVars)
   {
-    declaredSorts = lean_array_push(declaredSorts, sort_box(new Sort(sortVar)));
+    declaredSorts = lean_array_push(declaredSorts,
+                                    sort_box(owner_of(sm), new Sort(sortVar)));
   }
   return env_val(declaredSorts);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3397,7 +3406,8 @@ LEAN_EXPORT lean_obj_res symbolManager_getDeclaredTerms(b_lean_obj_arg sm)
   lean_object* declaredTerms = lean_mk_empty_array();
   for (const Term& termVar : termVars)
   {
-    declaredTerms = lean_array_push(declaredTerms, term_box(new Term(termVar)));
+    declaredTerms = lean_array_push(declaredTerms,
+                                    term_box(owner_of(sm), new Term(termVar)));
   }
   return env_val(declaredTerms);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3411,7 +3421,7 @@ LEAN_EXPORT lean_obj_res symbolManager_getNamedTerms(b_lean_obj_arg sm)
   for (const auto& pair : namedTerms)
   {
     nt = lean_array_push(nt,
-                         prod_mk(term_box(new Term(pair.first)),
+                         prod_mk(term_box(owner_of(sm), new Term(pair.first)),
                                  lean_mk_string(pair.second.c_str())));
   }
   return env_val(nt);
@@ -3423,8 +3433,9 @@ LEAN_EXPORT lean_obj_res symbolManager_getNamedTerms(b_lean_obj_arg sm)
 LEAN_EXPORT lean_obj_res inputParser_getSymbolManager(b_lean_obj_arg parser)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sm_box(new cvc5::parser::SymbolManager(
-      *mut_parser_unbox(parser)->getSymbolManager())));
+  return env_val(sm_box(owner_of(parser),
+                        new cvc5::parser::SymbolManager(
+                            *mut_parser_unbox(parser)->getSymbolManager())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3484,14 +3495,16 @@ LEAN_EXPORT lean_obj_res inputParser_nextCommand(b_lean_obj_arg parser)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      cmd_box(new parser::Command(mut_parser_unbox(parser)->nextCommand())));
+      cmd_box(owner_of(parser),
+              new parser::Command(mut_parser_unbox(parser)->nextCommand())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res inputParser_nextTerm(b_lean_obj_arg parser)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(mut_parser_unbox(parser)->nextTerm())));
+  return env_val(term_box(owner_of(parser),
+                          new Term(mut_parser_unbox(parser)->nextTerm())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3500,7 +3513,7 @@ LEAN_EXPORT lean_obj_res inputParser_nextTerm(b_lean_obj_arg parser)
 LEAN_EXPORT lean_obj_res solver_new(b_lean_obj_arg tm)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(solver_box(new Solver(*mut_tm_unbox(tm))));
+  return env_val(solver_box(owner_of(tm), new Solver(*mut_tm_unbox(tm))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3571,7 +3584,7 @@ LEAN_EXPORT lean_obj_res solver_simplify(b_lean_obj_arg solver,
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   Term value =
       solver_unbox(solver)->simplify(*term_unbox(term), bool_unbox(applySubs));
-  return env_val(term_box(new Term(value)));
+  return env_val(term_box(owner_of(solver), new Term(value)));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3589,7 +3602,7 @@ LEAN_EXPORT lean_obj_res solver_declareFun(b_lean_obj_arg solver,
   }
   Term f = solver_unbox(solver)->declareFun(
       lean_string_cstr(symbol), ss, *sort_unbox(sort), bool_unbox(fresh));
-  return env_val(term_box(new Term(f)));
+  return env_val(term_box(owner_of(solver), new Term(f)));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3634,8 +3647,9 @@ LEAN_EXPORT lean_obj_res solver_declareDatatype(b_lean_obj_arg solver,
     ctorVec.push_back(
         *datatypeConstructorDecl_unbox(lean_array_get_core(ctors, i)));
   }
-  return env_val(sort_box(new Sort(solver_unbox(solver)->declareDatatype(
-      lean_string_cstr(symbol), ctorVec))));
+  return env_val(sort_box(owner_of(solver),
+                          new Sort(solver_unbox(solver)->declareDatatype(
+                              lean_string_cstr(symbol), ctorVec))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3645,8 +3659,10 @@ LEAN_EXPORT lean_obj_res solver_declareSort(b_lean_obj_arg solver,
                                             lean_bool fresh)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(sort_box(new Sort(solver_unbox(solver)->declareSort(
-      lean_string_cstr(symbol), arity, bool_unbox(fresh)))));
+  return env_val(
+      sort_box(owner_of(solver),
+               new Sort(solver_unbox(solver)->declareSort(
+                   lean_string_cstr(symbol), arity, bool_unbox(fresh)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3668,7 +3684,7 @@ LEAN_EXPORT lean_obj_res solver_defineFun(b_lean_obj_arg solver,
                                               *sort_unbox(sort),
                                               *term_unbox(body),
                                               bool_unbox(global));
-  return env_val(term_box(new Term(term)));
+  return env_val(term_box(owner_of(solver), new Term(term)));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3690,7 +3706,7 @@ LEAN_EXPORT lean_obj_res solver_defineFunRec(b_lean_obj_arg solver,
                                                  *sort_unbox(sort),
                                                  *term_unbox(body),
                                                  bool_unbox(global));
-  return env_val(term_box(new Term(term)));
+  return env_val(term_box(owner_of(solver), new Term(term)));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3708,7 +3724,7 @@ LEAN_EXPORT lean_obj_res solver_defineFunRecTerm(b_lean_obj_arg solver,
   }
   Term term = solver_unbox(solver)->defineFunRec(
       *term_unbox(fun), boundVarVec, *term_unbox(body), bool_unbox(global));
-  return env_val(term_box(new Term(term)));
+  return env_val(term_box(owner_of(solver), new Term(term)));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3753,7 +3769,8 @@ LEAN_EXPORT lean_obj_res solver_getAssertions(b_lean_obj_arg solver)
   lean_object* assertions = lean_mk_empty_array();
   for (const Term& assertion : assertionVec)
   {
-    assertions = lean_array_push(assertions, term_box(new Term(assertion)));
+    assertions = lean_array_push(
+        assertions, term_box(owner_of(solver), new Term(assertion)));
   }
   return env_val(assertions);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3799,7 +3816,7 @@ LEAN_EXPORT lean_obj_res solver_getUnsatAssumptions(b_lean_obj_arg solver)
   lean_object* as = lean_mk_empty_array();
   for (const Term& assertion : assertions)
   {
-    as = lean_array_push(as, term_box(new Term(assertion)));
+    as = lean_array_push(as, term_box(owner_of(solver), new Term(assertion)));
   }
   return env_val(as);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3812,7 +3829,7 @@ LEAN_EXPORT lean_obj_res solver_getUnsatCore(b_lean_obj_arg solver)
   lean_object* as = lean_mk_empty_array();
   for (const Term& assertion : assertions)
   {
-    as = lean_array_push(as, term_box(new Term(assertion)));
+    as = lean_array_push(as, term_box(owner_of(solver), new Term(assertion)));
   }
   return env_val(as);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3825,7 +3842,7 @@ LEAN_EXPORT lean_obj_res solver_getUnsatCoreLemmas(b_lean_obj_arg solver)
   lean_object* as = lean_mk_empty_array();
   for (const Term& assertion : assertions)
   {
-    as = lean_array_push(as, term_box(new Term(assertion)));
+    as = lean_array_push(as, term_box(owner_of(solver), new Term(assertion)));
   }
   return env_val(as);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3840,7 +3857,7 @@ LEAN_EXPORT lean_obj_res solver_getTimeoutCore(b_lean_obj_arg solver)
   lean_object* terms = lean_mk_empty_array();
   for (const Term& term : termVec)
   {
-    terms = lean_array_push(terms, term_box(new Term(term)));
+    terms = lean_array_push(terms, term_box(owner_of(solver), new Term(term)));
   }
   return env_val(prod_mk(result_box(new Result(std::get<0>(pair))), terms));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3861,7 +3878,7 @@ solver_getTimeoutCoreAssuming(b_lean_obj_arg solver, b_lean_obj_arg assumptions)
   lean_object* terms = lean_mk_empty_array();
   for (const Term& term : termVec)
   {
-    terms = lean_array_push(terms, term_box(new Term(term)));
+    terms = lean_array_push(terms, term_box(owner_of(solver), new Term(term)));
   }
   return env_val(prod_mk(result_box(new Result(std::get<0>(pair))), terms));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3875,7 +3892,7 @@ LEAN_EXPORT lean_obj_res solver_getProof(b_lean_obj_arg solver, uint8_t pc)
   lean_object* ps = lean_mk_empty_array();
   for (const Proof& proof : proofs)
   {
-    ps = lean_array_push(ps, proof_box(new Proof(proof)));
+    ps = lean_array_push(ps, proof_box(owner_of(solver), new Proof(proof)));
   }
   return env_val(ps);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3886,7 +3903,8 @@ LEAN_EXPORT lean_obj_res solver_getValue(b_lean_obj_arg solver,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(solver_unbox(solver)->getValue(*term_unbox(term)))));
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->getValue(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3903,7 +3921,7 @@ LEAN_EXPORT lean_obj_res solver_getValues(b_lean_obj_arg solver,
   lean_object* vs = lean_mk_empty_array();
   for (const Term& value : values)
   {
-    vs = lean_array_push(vs, term_box(new Term(value)));
+    vs = lean_array_push(vs, term_box(owner_of(solver), new Term(value)));
   }
   return env_val(vs);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3918,7 +3936,7 @@ LEAN_EXPORT lean_obj_res solver_getModelDomainElements(b_lean_obj_arg solver,
   lean_object* es = lean_mk_empty_array();
   for (const Term& element : elements)
   {
-    es = lean_array_push(es, term_box(new Term(element)));
+    es = lean_array_push(es, term_box(owner_of(solver), new Term(element)));
   }
   return env_val(es);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -3957,8 +3975,10 @@ LEAN_EXPORT lean_obj_res solver_getQuantifierElimination(b_lean_obj_arg solver,
                                                          b_lean_obj_arg term)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(
-      solver_unbox(solver)->getQuantifierElimination(*term_unbox(term)))));
+  return env_val(term_box(
+      owner_of(solver),
+      new Term(
+          solver_unbox(solver)->getQuantifierElimination(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3967,8 +3987,9 @@ LEAN_EXPORT lean_obj_res solver_getQuantifierEliminationDisjunct(
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(solver_unbox(solver)->getQuantifierEliminationDisjunct(
-          *term_unbox(term)))));
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->getQuantifierEliminationDisjunct(
+                   *term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -3986,14 +4007,16 @@ LEAN_EXPORT lean_obj_res solver_declareSepHeap(b_lean_obj_arg solver,
 LEAN_EXPORT lean_obj_res solver_getValueSepHeap(b_lean_obj_arg solver)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->getValueSepHeap())));
+  return env_val(term_box(owner_of(solver),
+                          new Term(solver_unbox(solver)->getValueSepHeap())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res solver_getValueSepNil(b_lean_obj_arg solver)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->getValueSepNil())));
+  return env_val(term_box(owner_of(solver),
+                          new Term(solver_unbox(solver)->getValueSepNil())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4016,8 +4039,10 @@ LEAN_EXPORT lean_obj_res solver_declarePool(b_lean_obj_arg solver,
   {
     initValueVec.push_back(*term_unbox(lean_array_get_core(initValue, i)));
   }
-  return env_val(term_box(new Term(solver_unbox(solver)->declarePool(
-      lean_string_cstr(symbol), *sort_unbox(sort), initValueVec))));
+  return env_val(term_box(
+      owner_of(solver),
+      new Term(solver_unbox(solver)->declarePool(
+          lean_string_cstr(symbol), *sort_unbox(sort), initValueVec))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4037,13 +4062,16 @@ LEAN_EXPORT lean_obj_res solver_declareOracleFun(b_lean_obj_arg solver,
   {
     sortVec.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
+  // The callback runs only while the solver, which keeps its term manager
+  // alive, does: a raw pointer to the term manager's Lean object suffices.
+  lean_object* owner = owner_of(solver);
   std::function<Term(const std::vector<Term>&)> fun =
-      [fnRef](const std::vector<Term>& termVec) {
+      [fnRef, owner](const std::vector<Term>& termVec) {
         lean_object* fn = fnRef.get();
         lean_object* terms = lean_mk_empty_array();
         for (const Term& elem : termVec)
         {
-          terms = lean_array_push(terms, term_box(new Term(elem)));
+          terms = lean_array_push(terms, term_box(owner, new Term(elem)));
         }
         // increment `fn`'s ref count as `lean_apply_2` decrements it
         lean_inc(fn);
@@ -4070,7 +4098,7 @@ LEAN_EXPORT lean_obj_res solver_declareOracleFun(b_lean_obj_arg solver,
       };
   Term t = solver_unbox(solver)->declareOracleFun(
       lean_string_cstr(symbol), sortVec, *sort_unbox(sort), fun);
-  return env_val(term_box(new Term(t)));
+  return env_val(term_box(owner_of(solver), new Term(t)));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4087,6 +4115,7 @@ LEAN_EXPORT lean_obj_res solver_getInterpolantSimple(b_lean_obj_arg solver,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(term_box(
+      owner_of(solver),
       new Term(solver_unbox(solver)->getInterpolant(*term_unbox(conj)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -4096,16 +4125,18 @@ LEAN_EXPORT lean_obj_res solver_getInterpolantOfGrammar(b_lean_obj_arg solver,
                                                         b_lean_obj_arg grammar)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->getInterpolant(
-      *term_unbox(conj), *mut_grammar_unbox(grammar)))));
+  return env_val(
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->getInterpolant(
+                   *term_unbox(conj), *mut_grammar_unbox(grammar)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res solver_getInterpolantNext(b_lean_obj_arg solver)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(
-      term_box(new Term(solver_unbox(solver)->getInterpolantNext())));
+  return env_val(term_box(
+      owner_of(solver), new Term(solver_unbox(solver)->getInterpolantNext())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4114,7 +4145,8 @@ LEAN_EXPORT lean_obj_res solver_getAbductSimple(b_lean_obj_arg solver,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(
-      term_box(new Term(solver_unbox(solver)->getAbduct(*term_unbox(conj)))));
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->getAbduct(*term_unbox(conj)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4123,15 +4155,18 @@ LEAN_EXPORT lean_obj_res solver_getAbductOfGrammar(b_lean_obj_arg solver,
                                                    b_lean_obj_arg grammar)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->getAbduct(
-      *term_unbox(conj), *mut_grammar_unbox(grammar)))));
+  return env_val(
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->getAbduct(
+                   *term_unbox(conj), *mut_grammar_unbox(grammar)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res solver_getAbductNext(b_lean_obj_arg solver)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->getAbductNext())));
+  return env_val(term_box(owner_of(solver),
+                          new Term(solver_unbox(solver)->getAbductNext())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4188,7 +4223,7 @@ LEAN_EXPORT lean_obj_res solver_getLearnedLiterals(b_lean_obj_arg solver,
   lean_object* terms = lean_mk_empty_array();
   for (const Term& term : termVec)
   {
-    terms = lean_array_push(terms, term_box(new Term(term)));
+    terms = lean_array_push(terms, term_box(owner_of(solver), new Term(term)));
   }
   return env_val(terms);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -4210,6 +4245,7 @@ LEAN_EXPORT lean_obj_res solver_mkGrammar(b_lean_obj_arg solver,
     ntSymbolVec.push_back(*term_unbox(lean_array_get_core(ntSymbols, i)));
   }
   return env_val(grammar_box(
+      owner_of(solver),
       new Grammar(solver_unbox(solver)->mkGrammar(boundVarVec, ntSymbolVec))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -4225,8 +4261,10 @@ LEAN_EXPORT lean_obj_res solver_synthFunWithoutGrammar(b_lean_obj_arg solver,
   {
     boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
-  return env_val(term_box(new Term(solver_unbox(solver)->synthFun(
-      lean_string_cstr(symbol), boundVarVec, *sort_unbox(sort)))));
+  return env_val(
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->synthFun(
+                   lean_string_cstr(symbol), boundVarVec, *sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4243,6 +4281,7 @@ LEAN_EXPORT lean_obj_res solver_synthFunWithGrammar(b_lean_obj_arg solver,
     boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   return env_val(term_box(
+      owner_of(solver),
       new Term(solver_unbox(solver)->synthFun(lean_string_cstr(symbol),
                                               boundVarVec,
                                               *sort_unbox(sort),
@@ -4255,8 +4294,9 @@ LEAN_EXPORT lean_obj_res solver_declareSygusVar(b_lean_obj_arg solver,
                                                 b_lean_obj_arg sort)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->declareSygusVar(
-      lean_string_cstr(symbol), *sort_unbox(sort)))));
+  return env_val(term_box(owner_of(solver),
+                          new Term(solver_unbox(solver)->declareSygusVar(
+                              lean_string_cstr(symbol), *sort_unbox(sort)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4276,7 +4316,8 @@ LEAN_EXPORT lean_obj_res solver_getSygusConstraints(b_lean_obj_arg solver)
   lean_object* constraints = lean_mk_empty_array();
   for (const Term& constraint : constraintVec)
   {
-    constraints = lean_array_push(constraints, term_box(new Term(constraint)));
+    constraints = lean_array_push(
+        constraints, term_box(owner_of(solver), new Term(constraint)));
   }
   return env_val(constraints);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -4298,7 +4339,8 @@ LEAN_EXPORT lean_obj_res solver_getSygusAssumptions(b_lean_obj_arg solver)
   lean_object* assumptions = lean_mk_empty_array();
   for (const Term& assumption : assumptionVec)
   {
-    assumptions = lean_array_push(assumptions, term_box(new Term(assumption)));
+    assumptions = lean_array_push(
+        assumptions, term_box(owner_of(solver), new Term(assumption)));
   }
   return env_val(assumptions);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -4340,6 +4382,7 @@ LEAN_EXPORT lean_obj_res solver_getSynthSolution(b_lean_obj_arg solver,
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
   return env_val(term_box(
+      owner_of(solver),
       new Term(solver_unbox(solver)->getSynthSolution(*term_unbox(term)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
@@ -4357,7 +4400,8 @@ LEAN_EXPORT lean_obj_res solver_getSynthSolutions(b_lean_obj_arg solver,
   lean_object* solutions = lean_mk_empty_array();
   for (const Term& value : solutionVec)
   {
-    solutions = lean_array_push(solutions, term_box(new Term(value)));
+    solutions =
+        lean_array_push(solutions, term_box(owner_of(solver), new Term(value)));
   }
   return env_val(solutions);
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -4367,8 +4411,10 @@ LEAN_EXPORT lean_obj_res solver_findSynthWithoutGrammar(b_lean_obj_arg solver,
                                                         uint8_t findSynthTarget)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->findSynth(
-      static_cast<cvc5::modes::FindSynthTarget>(findSynthTarget)))));
+  return env_val(term_box(
+      owner_of(solver),
+      new Term(solver_unbox(solver)->findSynth(
+          static_cast<cvc5::modes::FindSynthTarget>(findSynthTarget)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
@@ -4377,16 +4423,19 @@ LEAN_EXPORT lean_obj_res solver_findSynthWithGrammar(b_lean_obj_arg solver,
                                                      b_lean_obj_arg grammar)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->findSynth(
-      static_cast<cvc5::modes::FindSynthTarget>(findSynthTarget),
-      *mut_grammar_unbox(grammar)))));
+  return env_val(
+      term_box(owner_of(solver),
+               new Term(solver_unbox(solver)->findSynth(
+                   static_cast<cvc5::modes::FindSynthTarget>(findSynthTarget),
+                   *mut_grammar_unbox(grammar)))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 
 LEAN_EXPORT lean_obj_res solver_findSynthNext(b_lean_obj_arg solver)
 {
   CVC5_LEAN_API_TRY_CATCH_ENV_BEGIN;
-  return env_val(term_box(new Term(solver_unbox(solver)->findSynthNext())));
+  return env_val(term_box(owner_of(solver),
+                          new Term(solver_unbox(solver)->findSynthNext())));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
 }
 }
