@@ -803,8 +803,7 @@ LEAN_EXPORT lean_obj_res sort_instantiate(b_lean_obj_arg s,
   std::vector<Sort> cvc5Sorts;
   for (size_t i = 0, n = lean_array_size(params); i < n; ++i)
   {
-    cvc5Sorts.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), params, lean_usize_to_nat(i))));
+    cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(params, i)));
   }
   return except_ok(sort_box(new Sort(sort_unbox(s)->instantiate(cvc5Sorts))));
   CVC5_LEAN_API_TRY_CATCH_EXCEPT_END;
@@ -818,14 +817,13 @@ LEAN_EXPORT lean_obj_res sort_substitute(b_lean_obj_arg s,
   std::vector<Sort> cvc5Sorts;
   for (size_t i = 0, n = lean_array_size(sorts); i < n; ++i)
   {
-    cvc5Sorts.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), sorts, lean_usize_to_nat(i))));
+    cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
   std::vector<Sort> cvc5Replacements;
   for (size_t i = 0, n = lean_array_size(replacements); i < n; ++i)
   {
-    cvc5Replacements.push_back(*sort_unbox(lean_array_get(
-        sort_box(new Sort()), replacements, lean_usize_to_nat(i))));
+    cvc5Replacements.push_back(
+        *sort_unbox(lean_array_get_core(replacements, i)));
   }
   return except_ok(sort_box(
       new Sort(sort_unbox(s)->substitute(cvc5Sorts, cvc5Replacements))));
@@ -1110,14 +1108,13 @@ LEAN_EXPORT lean_obj_res term_substitute(b_lean_obj_arg t,
   std::vector<Term> cvc5Terms;
   for (size_t i = 0, n = lean_array_size(terms); i < n; ++i)
   {
-    cvc5Terms.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), terms, lean_usize_to_nat(i))));
+    cvc5Terms.push_back(*term_unbox(lean_array_get_core(terms, i)));
   }
   std::vector<Term> cvc5Replacements;
   for (size_t i = 0, n = lean_array_size(replacements); i < n; ++i)
   {
-    cvc5Replacements.push_back(*term_unbox(lean_array_get(
-        term_box(new Term()), replacements, lean_usize_to_nat(i))));
+    cvc5Replacements.push_back(
+        *term_unbox(lean_array_get_core(replacements, i)));
   }
   return except_ok(term_box(
       new Term(term_unbox(t)->substitute(cvc5Terms, cvc5Replacements))));
@@ -2188,8 +2185,7 @@ LEAN_EXPORT lean_obj_res termManager_mkFunctionSort(b_lean_obj_arg tm,
   std::vector<Sort> cvc5Sorts;
   for (size_t i = 0, n = lean_array_size(sorts); i < n; ++i)
   {
-    cvc5Sorts.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), sorts, lean_usize_to_nat(i))));
+    cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
   return env_val(sort_box(new Sort(
       mut_tm_unbox(tm)->mkFunctionSort(cvc5Sorts, *sort_unbox(codomain)))));
@@ -2204,8 +2200,7 @@ LEAN_EXPORT lean_obj_res termManager_mkSkolem(b_lean_obj_arg tm,
   std::vector<Term> indexVec;
   for (size_t i = 0, n = lean_array_size(indices); i < n; ++i)
   {
-    indexVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), indices, lean_usize_to_nat(i))));
+    indexVec.push_back(*term_unbox(lean_array_get_core(indices, i)));
   }
   return env_val(term_box(new Term(
       mut_tm_unbox(tm)->mkSkolem(static_cast<SkolemId>(si), indexVec))));
@@ -2228,8 +2223,7 @@ LEAN_EXPORT lean_obj_res termManager_mkPredicateSort(b_lean_obj_arg tm,
   std::vector<Sort> cvc5Sorts;
   for (size_t i = 0, n = lean_array_size(sorts); i < n; ++i)
   {
-    cvc5Sorts.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), sorts, lean_usize_to_nat(i))));
+    cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
   return env_val(
       sort_box(new Sort(mut_tm_unbox(tm)->mkPredicateSort(cvc5Sorts))));
@@ -2243,8 +2237,7 @@ LEAN_EXPORT lean_obj_res termManager_mkTupleSort(b_lean_obj_arg tm,
   std::vector<Sort> cvc5Sorts;
   for (size_t i = 0, n = lean_array_size(sorts); i < n; ++i)
   {
-    cvc5Sorts.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), sorts, lean_usize_to_nat(i))));
+    cvc5Sorts.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
   return env_val(sort_box(new Sort(mut_tm_unbox(tm)->mkTupleSort(cvc5Sorts))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -2257,10 +2250,7 @@ LEAN_EXPORT lean_obj_res termManager_mkRecordSort(b_lean_obj_arg tm,
   std::vector<std::pair<std::string, Sort>> fieldsVec;
   for (size_t i = 0, n = lean_array_size(fields); i < n; ++i)
   {
-    lean_object* prod =
-        lean_array_get(prod_mk(lean_mk_string(""), sort_box(new Sort())),
-                       fields,
-                       lean_usize_to_nat(i));
+    lean_object* prod = lean_array_get_core(fields, i);
     fieldsVec.push_back(std::make_pair(lean_string_cstr(prod_fst(prod)),
                                        *sort_unbox(prod_snd(prod))));
   }
@@ -2619,8 +2609,7 @@ LEAN_EXPORT lean_obj_res termManager_mkTuple(b_lean_obj_arg tm,
   std::vector<Term> cs;
   for (size_t i = 0, n = lean_array_size(terms); i < n; ++i)
   {
-    cs.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), terms, lean_usize_to_nat(i))));
+    cs.push_back(*term_unbox(lean_array_get_core(terms, i)));
   }
   return env_val(term_box(new Term(mut_tm_unbox(tm)->mkTuple(cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -2680,8 +2669,7 @@ LEAN_EXPORT lean_obj_res termManager_mkNullableLift(b_lean_obj_arg tm,
   std::vector<Term> cs;
   for (size_t i = 0, n = lean_array_size(args); i < n; ++i)
   {
-    cs.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), args, lean_usize_to_nat(i))));
+    cs.push_back(*term_unbox(lean_array_get_core(args, i)));
   }
   return env_val(term_box(new Term(mut_tm_unbox(tm)->mkNullableLift(k, cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -2696,8 +2684,7 @@ LEAN_EXPORT lean_obj_res termManager_mkTerm(b_lean_obj_arg tm,
   std::vector<Term> cs;
   for (size_t i = 0, n = lean_array_size(children); i < n; ++i)
   {
-    cs.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), children, lean_usize_to_nat(i))));
+    cs.push_back(*term_unbox(lean_array_get_core(children, i)));
   }
   return env_val(term_box(new Term(mut_tm_unbox(tm)->mkTerm(k, cs))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -2711,8 +2698,7 @@ LEAN_EXPORT lean_obj_res termManager_mkTermOfOp(b_lean_obj_arg tm,
   std::vector<Term> cs;
   for (size_t i = 0, n = lean_array_size(children); i < n; ++i)
   {
-    cs.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), children, lean_usize_to_nat(i))));
+    cs.push_back(*term_unbox(lean_array_get_core(children, i)));
   }
   return env_val(
       term_box(new Term(mut_tm_unbox(tm)->mkTerm(*op_unbox(op), cs))));
@@ -2748,8 +2734,7 @@ LEAN_EXPORT lean_obj_res termManager_mkOpOfIndices(b_lean_obj_arg tm,
   std::vector<uint32_t> indices;
   for (size_t i = 0, n = lean_array_size(args); i < n; ++i)
   {
-    indices.push_back(lean_uint32_of_nat_mk(
-        lean_array_get(lean_usize_to_nat(0), args, lean_usize_to_nat(i))));
+    indices.push_back(lean_uint32_of_nat(lean_array_get_core(args, i)));
   }
   return env_val(op_box(new Op(mut_tm_unbox(tm)->mkOp(k, indices))));
   CVC5_LEAN_API_TRY_CATCH_ENV_END;
@@ -2775,8 +2760,7 @@ LEAN_EXPORT lean_obj_res termManager_mkDatatypeDecl(b_lean_obj_arg tm,
   std::vector<Sort> ss;
   for (size_t i = 0, n = lean_array_size(sorts); i < n; ++i)
   {
-    ss.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), sorts, lean_usize_to_nat(i))));
+    ss.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
   return env_val(
       datatypeDecl_box(new DatatypeDecl(mut_tm_unbox(tm)->mkDatatypeDecl(
@@ -2809,8 +2793,7 @@ LEAN_EXPORT lean_obj_res termManager_mkDatatypeSorts(b_lean_obj_arg tm,
   std::vector<DatatypeDecl> dtDeclsVec;
   for (size_t i = 0, n = lean_array_size(dtDecls); i < n; ++i)
   {
-    dtDeclsVec.push_back(*datatypeDecl_unbox(lean_array_get(
-        datatypeDecl_box(new DatatypeDecl()), dtDecls, lean_usize_to_nat(i))));
+    dtDeclsVec.push_back(*datatypeDecl_unbox(lean_array_get_core(dtDecls, i)));
   }
   std::vector<Sort> sortsVec = mut_tm_unbox(tm)->mkDatatypeSorts(dtDeclsVec);
   lean_object* sorts = lean_mk_empty_array();
@@ -3300,8 +3283,7 @@ LEAN_EXPORT lean_obj_res grammar_addRules(lean_obj_arg grammarArg,
   std::vector<Term> ruleVec;
   for (size_t i = 0, n = lean_array_size(rules); i < n; ++i)
   {
-    ruleVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), rules, lean_usize_to_nat(i))));
+    ruleVec.push_back(*term_unbox(lean_array_get_core(rules, i)));
   }
   mut_grammar_unbox(grammar)->addRules(*term_unbox(ntSymbol), ruleVec);
   return env_val(grammar);
@@ -3603,8 +3585,7 @@ LEAN_EXPORT lean_obj_res solver_declareFun(b_lean_obj_arg solver,
   std::vector<Sort> ss;
   for (size_t i = 0, n = lean_array_size(sorts); i < n; ++i)
   {
-    ss.push_back(*sort_unbox(
-        lean_array_get(sort_box(new Sort()), sorts, lean_usize_to_nat(i))));
+    ss.push_back(*sort_unbox(lean_array_get_core(sorts, i)));
   }
   Term f = solver_unbox(solver)->declareFun(
       lean_string_cstr(symbol), ss, *sort_unbox(sort), bool_unbox(fresh));
@@ -3635,8 +3616,7 @@ LEAN_EXPORT lean_obj_res solver_checkSatAssuming(b_lean_obj_arg solver,
   std::vector<Term> formulas;
   for (size_t i = 0, n = lean_array_size(assumptions); i < n; ++i)
   {
-    formulas.push_back(*term_unbox(lean_array_get(
-        term_box(new Term()), assumptions, lean_usize_to_nat(i))));
+    formulas.push_back(*term_unbox(lean_array_get_core(assumptions, i)));
   }
   Result res = solver_unbox(solver)->checkSatAssuming(formulas);
   return env_val(result_box(new Result(res)));
@@ -3651,10 +3631,8 @@ LEAN_EXPORT lean_obj_res solver_declareDatatype(b_lean_obj_arg solver,
   std::vector<DatatypeConstructorDecl> ctorVec;
   for (size_t i = 0, n = lean_array_size(ctors); i < n; ++i)
   {
-    ctorVec.push_back(*datatypeConstructorDecl_unbox(lean_array_get(
-        datatypeConstructorDecl_box(new DatatypeConstructorDecl()),
-        ctors,
-        lean_usize_to_nat(i))));
+    ctorVec.push_back(
+        *datatypeConstructorDecl_unbox(lean_array_get_core(ctors, i)));
   }
   return env_val(sort_box(new Sort(solver_unbox(solver)->declareDatatype(
       lean_string_cstr(symbol), ctorVec))));
@@ -3683,8 +3661,7 @@ LEAN_EXPORT lean_obj_res solver_defineFun(b_lean_obj_arg solver,
   std::vector<Term> boundVarVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
-    boundVarVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), boundVars, lean_usize_to_nat(i))));
+    boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   Term term = solver_unbox(solver)->defineFun(lean_string_cstr(symbol),
                                               boundVarVec,
@@ -3706,8 +3683,7 @@ LEAN_EXPORT lean_obj_res solver_defineFunRec(b_lean_obj_arg solver,
   std::vector<Term> boundVarVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
-    boundVarVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), boundVars, lean_usize_to_nat(i))));
+    boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   Term term = solver_unbox(solver)->defineFunRec(lean_string_cstr(symbol),
                                                  boundVarVec,
@@ -3728,8 +3704,7 @@ LEAN_EXPORT lean_obj_res solver_defineFunRecTerm(b_lean_obj_arg solver,
   std::vector<Term> boundVarVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
-    boundVarVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), boundVars, lean_usize_to_nat(i))));
+    boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   Term term = solver_unbox(solver)->defineFunRec(
       *term_unbox(fun), boundVarVec, *term_unbox(body), bool_unbox(global));
@@ -3747,27 +3722,23 @@ LEAN_EXPORT lean_obj_res solver_defineFunsRec(b_lean_obj_arg solver,
   std::vector<Term> funVec;
   for (size_t i = 0, n = lean_array_size(funs); i < n; ++i)
   {
-    funVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), funs, lean_usize_to_nat(i))));
+    funVec.push_back(*term_unbox(lean_array_get_core(funs, i)));
   }
   std::vector<std::vector<Term>> boundVarVecVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
     std::vector<Term> boundVarVec;
-    lean_obj_res boundVarArray =
-        lean_array_get(lean_mk_empty_array(), boundVars, lean_usize_to_nat(i));
+    lean_obj_res boundVarArray = lean_array_get_core(boundVars, i);
     for (size_t j = 0, n = lean_array_size(boundVarArray); j < n; ++j)
     {
-      boundVarVec.push_back(*term_unbox(lean_array_get(
-          term_box(new Term()), boundVarArray, lean_usize_to_nat(j))));
+      boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVarArray, j)));
     }
     boundVarVecVec.push_back(boundVarVec);
   }
   std::vector<Term> bodyVec;
   for (size_t i = 0, n = lean_array_size(bodies); i < n; ++i)
   {
-    bodyVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), bodies, lean_usize_to_nat(i))));
+    bodyVec.push_back(*term_unbox(lean_array_get_core(bodies, i)));
   }
   solver_unbox(solver)->defineFunsRec(
       funVec, boundVarVecVec, bodyVec, bool_unbox(global));
@@ -3882,8 +3853,7 @@ solver_getTimeoutCoreAssuming(b_lean_obj_arg solver, b_lean_obj_arg assumptions)
   std::vector<Term> formulas;
   for (size_t i = 0, n = lean_array_size(assumptions); i < n; ++i)
   {
-    formulas.push_back(*term_unbox(lean_array_get(
-        term_box(new Term()), assumptions, lean_usize_to_nat(i))));
+    formulas.push_back(*term_unbox(lean_array_get_core(assumptions, i)));
   }
   std::pair<Result, std::vector<Term>> pair =
       solver_unbox(solver)->getTimeoutCoreAssuming(formulas);
@@ -3927,8 +3897,7 @@ LEAN_EXPORT lean_obj_res solver_getValues(b_lean_obj_arg solver,
   std::vector<Term> ts;
   for (size_t i = 0, n = lean_array_size(terms); i < n; ++i)
   {
-    ts.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), terms, lean_usize_to_nat(i))));
+    ts.push_back(*term_unbox(lean_array_get_core(terms, i)));
   }
   std::vector<Term> values = solver_unbox(solver)->getValue(ts);
   lean_object* vs = lean_mk_empty_array();
@@ -3977,8 +3946,7 @@ LEAN_EXPORT lean_obj_res solver_getModel(b_lean_obj_arg solver,
   std::vector<Term> constVec;
   for (size_t i = 0, n = lean_array_size(consts); i < n; ++i)
   {
-    constVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), consts, lean_usize_to_nat(i))));
+    constVec.push_back(*term_unbox(lean_array_get_core(consts, i)));
   }
   return env_val(lean_mk_string(
       solver_unbox(solver)->getModel(sortVec, constVec).c_str()));
@@ -4046,8 +4014,7 @@ LEAN_EXPORT lean_obj_res solver_declarePool(b_lean_obj_arg solver,
   std::vector<Term> initValueVec;
   for (size_t i = 0, n = lean_array_size(initValue); i < n; ++i)
   {
-    initValueVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), initValue, lean_usize_to_nat(i))));
+    initValueVec.push_back(*term_unbox(lean_array_get_core(initValue, i)));
   }
   return env_val(term_box(new Term(solver_unbox(solver)->declarePool(
       lean_string_cstr(symbol), *sort_unbox(sort), initValueVec))));
@@ -4184,8 +4151,7 @@ LEAN_EXPORT lean_obj_res solver_blockModelValues(b_lean_obj_arg solver,
   std::vector<Term> termVec;
   for (size_t i = 0, n = lean_array_size(terms); i < n; ++i)
   {
-    termVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), terms, lean_usize_to_nat(i))));
+    termVec.push_back(*term_unbox(lean_array_get_core(terms, i)));
   }
   solver_unbox(solver)->blockModelValues(termVec);
   return env_val(mk_unit_unit());
@@ -4236,14 +4202,12 @@ LEAN_EXPORT lean_obj_res solver_mkGrammar(b_lean_obj_arg solver,
   std::vector<Term> boundVarVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
-    boundVarVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), boundVars, lean_usize_to_nat(i))));
+    boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   std::vector<Term> ntSymbolVec;
   for (size_t i = 0, n = lean_array_size(ntSymbols); i < n; ++i)
   {
-    ntSymbolVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), ntSymbols, lean_usize_to_nat(i))));
+    ntSymbolVec.push_back(*term_unbox(lean_array_get_core(ntSymbols, i)));
   }
   return env_val(grammar_box(
       new Grammar(solver_unbox(solver)->mkGrammar(boundVarVec, ntSymbolVec))));
@@ -4259,8 +4223,7 @@ LEAN_EXPORT lean_obj_res solver_synthFunWithoutGrammar(b_lean_obj_arg solver,
   std::vector<Term> boundVarVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
-    boundVarVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), boundVars, lean_usize_to_nat(i))));
+    boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   return env_val(term_box(new Term(solver_unbox(solver)->synthFun(
       lean_string_cstr(symbol), boundVarVec, *sort_unbox(sort)))));
@@ -4277,8 +4240,7 @@ LEAN_EXPORT lean_obj_res solver_synthFunWithGrammar(b_lean_obj_arg solver,
   std::vector<Term> boundVarVec;
   for (size_t i = 0, n = lean_array_size(boundVars); i < n; ++i)
   {
-    boundVarVec.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), boundVars, lean_usize_to_nat(i))));
+    boundVarVec.push_back(*term_unbox(lean_array_get_core(boundVars, i)));
   }
   return env_val(term_box(
       new Term(solver_unbox(solver)->synthFun(lean_string_cstr(symbol),
@@ -4389,8 +4351,7 @@ LEAN_EXPORT lean_obj_res solver_getSynthSolutions(b_lean_obj_arg solver,
   std::vector<Term> ts;
   for (size_t i = 0, n = lean_array_size(terms); i < n; ++i)
   {
-    ts.push_back(*term_unbox(
-        lean_array_get(term_box(new Term()), terms, lean_usize_to_nat(i))));
+    ts.push_back(*term_unbox(lean_array_get_core(terms, i)));
   }
   std::vector<Term> solutionVec = solver_unbox(solver)->getSynthSolutions(ts);
   lean_object* solutions = lean_mk_empty_array();
