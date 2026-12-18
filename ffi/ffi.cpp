@@ -1738,11 +1738,11 @@ LEAN_EXPORT uint64_t proof_hash(b_lean_obj_arg p)
   return std::hash<Proof>()(*proof_unbox(p));
 }
 
-static void termManager_finalize(void*)
+static void termManager_finalize(void* obj)
 {
-  // Deliberately not freed: `Term`, `Sort`, `Op`, `Proof` and `Solver` objects
-  // keep raw pointers into their term manager and may outlive its Lean object.
-  // (Freeing it needs those objects to hold a reference to it.)
+  // Every object created from this term manager holds a reference to it (see
+  // `OwnedBox`), so none is left.
+  delete static_cast<TermManager*>(obj);
 }
 
 static void termManager_foreach(void*, b_lean_obj_arg)
