@@ -18,6 +18,16 @@ public section
 
 open cvc5.Init
 
+/-! Lean v4.37.0 (lean4#16099) removed the following two instances for function types. Without them,
+    `extern_def`s with 5+ arguments fail. Restored for this file only. -/
+private local instance (priority := low) instNonemptyArrow {α : Sort u} {β : Sort v}
+    [Nonempty β] : Nonempty (α → β) :=
+  ⟨fun _ => Classical.ofNonempty⟩
+
+private local instance (priority := low) instInhabitedArrow (α : Sort u) {β : Sort v}
+    [Inhabited β] : Inhabited (α → β) :=
+  ⟨fun _ => default⟩
+
 @[export prod_mk_generic]
 private def mkProd := @Prod.mk
 
