@@ -104,4 +104,26 @@ test![TestLifetime, nullObjects] do
   assertTrue (cvc5.Sort.null ()).isNull
   assertTrue (DatatypeDecl.null ()).isNull
 
+-- Terms of `tm` whose last reference is dropped by another thread, while this one keeps using
+-- `tm`: their finalizers run on that thread, which must not delete them (the term manager's
+-- reference counts are unsynchronized), but queue them for the thread using `tm`.
+test![TestLifetime, dropOnAnotherThread] tm => do
+  let int ← tm.getIntegerSort
+  let mut tasks := #[]
+  for round in [0:40] do
+    let mut ts := #[]
+    for i in [0:200] do
+      ts := ts.push (← tm.mkTerm .ADD #[← tm.mkInteger (round * 200 + i), ← tm.mkConst int])
+    -- `ts` is moved into the task, which drops it, and so finalizes the terms, on its thread
+    tasks := tasks.push (← IO.asTask (prio := .dedicated) do
+      IO.sleep 1
+      return ts.size)
+    -- meanwhile, keep using `tm` on this thread
+    for i in [0:200] do
+      let _ ← tm.mkTerm .MULT #[← tm.mkInteger i, ← tm.mkInteger (i + 1)]
+  for t in tasks do
+    match t.get with
+    | .ok n => assertEq n 200
+    | .error e => fail s!"task failed: {e}"
+
 end cvc5.Test

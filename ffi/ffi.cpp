@@ -2,6 +2,11 @@
 #include <cvc5/cvc5_parser.h>
 #include <lean/lean.h>
 
+#include <atomic>
+#include <mutex>
+#include <utility>
+#include <vector>
+
 using namespace cvc5;
 
 typedef uint8_t lean_bool;
@@ -345,7 +350,72 @@ struct OwnedBox
   void* d_val;           // the cvc5 object
 };
 
+// ## Deferred deletion
+//
+// A term manager's node reference counts are not synchronized, so an object of
+// a term manager may only be deleted by the thread using that term manager (or
+// once no thread can use it). Lean, however, runs an object's finalizer on
+// whichever thread drops its last reference, which for an object shared between
+// tasks (e.g., sent over a channel) may be any thread. So, as cvc5's own Java
+// API does (`NativeContext`), finalizers do not delete an owned object: they
+// queue it on its term manager, and the queue is drained by the next FFI call
+// that unboxes an object of that term manager, on the thread using it, or by
+// the term manager's finalizer, once no thread can use it. This assumes that
+// one thread at a time uses a given term manager, as cvc5 itself does.
+
+/** The payload of a boxed term manager. */
+struct TmBox
+{
+  TermManager* d_tm;
+  std::mutex d_mutex;  // guards `d_pending`
+  /** Objects of this term manager waiting to be deleted, with their deleter,
+   * in the order they were queued. */
+  std::vector<std::pair<void (*)(void*), void*>> d_pending;
+  std::atomic<bool> d_hasPending{false};
+};
+
 static lean_external_class* g_termManager_class = nullptr;
+
+static inline TmBox* tmBox_of(b_lean_obj_arg tm)
+{
+  return static_cast<TmBox*>(lean_get_external_data(tm));
+}
+
+/** Queues `obj` for deletion by `del` on the term manager boxed in `tm`. */
+static void tm_defer(b_lean_obj_arg tm, void (*del)(void*), void* obj)
+{
+  TmBox* box = tmBox_of(tm);
+  std::lock_guard<std::mutex> lock(box->d_mutex);
+  box->d_pending.emplace_back(del, obj);
+  box->d_hasPending.store(true, std::memory_order_release);
+}
+
+/** Deletes the objects queued on `box`, in order. Deleting an object can queue
+ * more (a solver's oracle callback releases a Lean closure, whose finalization
+ * can finalize boxed objects), so the queue is taken out of the lock before
+ * deleting, and drained until empty. */
+static void tm_drain(TmBox* box)
+{
+  for (;;)
+  {
+    std::vector<std::pair<void (*)(void*), void*>> work;
+    {
+      std::lock_guard<std::mutex> lock(box->d_mutex);
+      work.swap(box->d_pending);
+      box->d_hasPending.store(false, std::memory_order_relaxed);
+    }
+    if (work.empty()) return;
+    for (auto& [del, obj] : work) del(obj);
+  }
+}
+
+/** Called on every unboxing: deletes what was queued on the term manager boxed
+ * in `tm`, if anything, since this thread is now using it. */
+static inline void tm_drain_if_pending(b_lean_obj_arg tm)
+{
+  TmBox* box = tmBox_of(tm);
+  if (box->d_hasPending.load(std::memory_order_acquire)) tm_drain(box);
+}
 
 /** The term manager `o` was created from: `o` itself if it is a term manager.
  */
@@ -359,13 +429,27 @@ static inline lean_object* owner_of(b_lean_obj_arg o)
 extern "C++" {
 
 template <class T>
+static void delete_as(void* obj)
+{
+  delete static_cast<T*>(obj);
+}
+
+template <class T>
 static void owned_finalize(void* obj)
 {
   OwnedBox* box = static_cast<OwnedBox*>(obj);
-  // First the object, which may hand nodes back to its term manager, then the
-  // reference that keeps the term manager alive.
-  delete static_cast<T*>(box->d_val);
-  if (box->d_owner != nullptr) lean_dec(box->d_owner);
+  if (box->d_owner == nullptr)
+  {
+    delete static_cast<T*>(box->d_val);  // a null object: no term manager
+  }
+  else
+  {
+    // Queue the object first, then release the reference that keeps its term
+    // manager alive: if that was the last, the term manager's finalizer
+    // deletes the object before the term manager.
+    tm_defer(box->d_owner, delete_as<T>, box->d_val);
+    lean_dec(box->d_owner);
+  }
   delete box;
 }
 
@@ -391,8 +475,9 @@ static inline lean_obj_res owned_box(lean_external_class*& cls,
 template <class T>
 static inline T* owned_unbox(b_lean_obj_arg o)
 {
-  return static_cast<T*>(
-      static_cast<OwnedBox*>(lean_get_external_data(o))->d_val);
+  OwnedBox* box = static_cast<OwnedBox*>(lean_get_external_data(o));
+  if (box->d_owner != nullptr) tm_drain_if_pending(box->d_owner);
+  return static_cast<T*>(box->d_val);
 }
 
 }  // extern "C++"
@@ -1741,8 +1826,12 @@ LEAN_EXPORT uint64_t proof_hash(b_lean_obj_arg p)
 static void termManager_finalize(void* obj)
 {
   // Every object created from this term manager holds a reference to it (see
-  // `OwnedBox`), so none is left.
-  delete static_cast<TermManager*>(obj);
+  // `OwnedBox`), so none is left but those queued for deletion: delete them,
+  // then the term manager. No thread can be using it any more.
+  TmBox* box = static_cast<TmBox*>(obj);
+  tm_drain(box);
+  delete box->d_tm;
+  delete box;
 }
 
 static void termManager_foreach(void*, b_lean_obj_arg)
@@ -1757,17 +1846,20 @@ static inline lean_obj_res tm_box(TermManager* tm)
     g_termManager_class =
         lean_register_external_class(termManager_finalize, termManager_foreach);
   }
-  return lean_alloc_external(g_termManager_class, tm);
-}
-
-static inline const TermManager* tm_unbox(b_lean_obj_arg tm)
-{
-  return static_cast<TermManager*>(lean_get_external_data(tm));
+  TmBox* box = new TmBox();
+  box->d_tm = tm;
+  return lean_alloc_external(g_termManager_class, box);
 }
 
 static inline TermManager* mut_tm_unbox(b_lean_obj_arg tm)
 {
-  return static_cast<TermManager*>(lean_get_external_data(tm));
+  tm_drain_if_pending(tm);
+  return tmBox_of(tm)->d_tm;
+}
+
+static inline const TermManager* tm_unbox(b_lean_obj_arg tm)
+{
+  return mut_tm_unbox(tm);
 }
 
 LEAN_EXPORT lean_obj_res termManager_new()
@@ -1961,7 +2053,18 @@ struct InputParserBox
 static void inputParser_finalize(void* obj)
 {
   InputParserBox* box = static_cast<InputParserBox*>(obj);
-  delete static_cast<cvc5::parser::InputParser*>(box->d_box.d_val);
+  // Queued (see `owned_finalize`) before the solver and symbol manager it
+  // points into, which are thus deleted after it.
+  if (box->d_box.d_owner != nullptr)
+  {
+    tm_defer(box->d_box.d_owner,
+             delete_as<cvc5::parser::InputParser>,
+             box->d_box.d_val);
+  }
+  else
+  {
+    delete static_cast<cvc5::parser::InputParser*>(box->d_box.d_val);
+  }
   lean_dec(box->d_solver);
   if (box->d_sm != nullptr) lean_dec(box->d_sm);
   if (box->d_box.d_owner != nullptr) lean_dec(box->d_box.d_owner);
