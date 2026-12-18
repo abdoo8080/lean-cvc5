@@ -2034,9 +2034,22 @@ static void inputParser_finalize(void* obj)
   delete box;
 }
 
-static void inputParser_foreach(void*, b_lean_obj_arg)
+/** Applies the `foreach` callback `fn` to the Lean object `o` (if any), as the
+ * runtime expects of an external object's children, e.g., when marking it as
+ * shared between threads: `lean_apply_1` consumes `fn` and its argument. */
+static inline void foreach_visit(b_lean_obj_arg fn, b_lean_obj_arg o)
 {
-  // do nothing since `InputParser` does not contain nested Lean objects
+  if (o == nullptr) return;
+  lean_inc(fn);
+  lean_inc(o);
+  lean_dec(lean_apply_1(fn, o));
+}
+
+static void inputParser_foreach(void* obj, b_lean_obj_arg fn)
+{
+  InputParserBox* box = static_cast<InputParserBox*>(obj);
+  foreach_visit(fn, box->d_solver);
+  foreach_visit(fn, box->d_sm);
 }
 
 static lean_external_class* g_inputParser_class = nullptr;
