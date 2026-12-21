@@ -132,3 +132,22 @@ lean_lib cvc5 where
 @[test_driver]
 lean_lib cvc5Test where
   globs := #[Glob.submodules `cvc5Test]
+
+/-- `lake script run leakCheck [iterations]`: run `scripts/LeakCheck.lean` (see there) with this
+package's native code loaded; `lake build` first. It is not an executable: from Lean v4.37.0,
+executables link Lean's own CaDiCaL, whose symbols clash with those of the CaDiCaL in cvc5's static
+libraries. -/
+script leakCheck args do
+  let pkg ← getRootPackage
+  let libDir := pkg.buildDir / "lib"
+  let mut dynlibs := #[libDir / nameToSharedLib "cvc5_cvc5"]
+  for entry in ← (libDir / "lean").readDir do
+    if entry.fileName.startsWith "cvc5_cvc5" && entry.path.extension == some sharedLibExt then
+      dynlibs := dynlibs.push entry.path
+  let child ← IO.Process.spawn {
+    cmd := (← getLean).toString
+    args := dynlibs.map (s!"--load-dynlib={·}") ++
+      #["--run", (pkg.dir / "scripts" / "LeakCheck.lean").toString] ++ args.toArray
+    env := ← getAugmentedEnv
+  }
+  child.wait

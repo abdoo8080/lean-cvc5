@@ -34,6 +34,24 @@ your system. If you are using Windows, you need to have `clang` and `libc++`
 (version 19) installed on your `MSYS2` environment. Build this library by running
 `lake build` in the root directory of the project.
 
+## Memory and threads
+
+Objects are freed when their Lean values are. Every object (term, sort, proof, solver, ...) keeps
+the term manager it was created from alive, so objects stay usable after the term manager and the
+solver that created them have gone out of scope, and a term manager is freed once nothing created
+from it is left.
+
+A term manager, with everything created from it, may be used by one thread at a time, as in cvc5
+itself. cvc5 allows separate term managers to be used concurrently, but cvc5 1.3.2 can crash when
+solvers of separate term managers run on several threads at once, notably with proofs enabled; this
+happens with cvc5's C++ API alone. Objects may be passed between threads
+(e.g., returned from a task or sent over a channel) and dropped on any thread: an object whose last
+reference is dropped is not deleted there, but queued on its term manager, and deleted by the next
+call that uses the term manager, or with the term manager.
+
+`lake script run leakCheck [n]` runs n queries, each with its own term manager and solver, and reports
+the growth of the resident set size per query.
+
 ## Missing features
 
 Term API:
